@@ -1,0 +1,196 @@
+# T-18 — Exposed credentials in shell history, SSH keys, and config stores
+
+ATT&CK: T1552 (Unsecured Credentials: `.001` Credentials In Files, `.003` Bash History,
+`.004` Private Keys). Package: `checks/pkg/credexposure`.
+
+> **The report contains live secrets.** By design (package comment in
+> `credexposure.go`) matched secrets are printed **in clear text**, so the terminal
+> output and `linumerator-report-*.log` must be handled as sensitive. There is no
+> redaction.
+
+## What it looks for
+Home directories come from `/etc/passwd`, plus `/root` and every directory under
+`/home` (`discoverHomes`). Four surfaces are scanned, in this order:
+
+1. **Shell and REPL histories** (`history.go`): `.bash_history`, `.zsh_history`,
+   `.ash_history`, `.sh_history`, `.ksh_history`, `.mysql_history`, `.psql_history`,
+   `.rediscli_history`, `.python_history`, read up to 1 MiB each. Lines are matched
+   against high-confidence patterns: a password piped to `sudo -S`, `sshpass -p`,
+   inline MySQL/MariaDB passwords, `curl`/`wget` credentials, credentials embedded in a
+   URL, `redis-cli -a`, `ldap* -w`, `smbclient -U user%pass`, `openssl -pass pass:`,
+   secret environment variables, SQL `IDENTIFIED BY`/`WITH PASSWORD`, and well-known
+   token prefixes. Placeholders and variable references are ignored (`isPlaceholder`).
+2. **SSH** (`ssh.go`):
+   - a `~/.ssh` directory or `authorized_keys[2]` writable by someone other than its
+     owner (`t.WritableFor`, membership- and read-only-mount-aware);
+   - private keys in `~/.ssh`, `/etc/ssh` and up to three levels under `/opt` and
+     `/srv`, readable by someone other than the owner. PEM and OpenSSH keys are
+     classified as encrypted or unencrypted;
+   - **host keys** (`/etc/ssh/ssh_host_*_key`) are routed to a separate finding
+     (`inspectHostKey`): exposure lets someone impersonate the server, it is not a
+     login;
+   - `PermitEmptyPasswords yes` in the sshd configuration **as sshd reads it**
+     (`sshdConfigFiles`): `/etc/ssh/sshd_config` with each active `Include` expanded in
+     place. A drop-in under `sshd_config.d/` is only read if an `Include` pulls it in,
+     so on OpenSSH < 7.3 (no `Include`) it is ignored. The first occurrence wins.
+3. **Credential stores** (`stores.go`): `/etc/fstab` with `password=`/`passwd=` mount
+   options, `/etc/mysql/debian.cnf`, and per-home `.netrc`, `.pgpass`, `.pgpass.bak`,
+   `.my.cnf`, `.git-credentials`, `.aws/credentials`, `.kube/config`,
+   `.docker/config.json`.
+4. **Application configs** (`stores.go`): `Environment=` secrets in systemd `.service`
+   files and `.service.d/*.conf` drop-ins; `.env` files (not `.env.example` and similar
+   templates), `.git/config` URLs with embedded credentials, and `terraform.tfstate`
+   under `/opt`, `/srv`, `/var/www` (three levels).
+
+**Readability** (`readersOtherThan`): a file counts as exposed when it is
+world-readable, or group-readable by a group other than `root` or the owner's, **and**
+that audience can traverse every ancestor directory (`canTraverseAncestors`). A
+group-readable file whose group has no non-root member, or is an admin group, is not
+exposed (`t.GroupConfersAccess`); a group missing from `/etc/group` is kept.
+
+## Severity
+
+| Finding | Severity |
+|---------|----------|
+| History readable by others | HIGH; CRITICAL if the owner is root or the secret is a `sudo -S` password |
+| History readable only by its owner | MEDIUM (hygiene: any foothold as that user gets it) |
+| Writable `~/.ssh` or `authorized_keys` | computed: CRITICAL if the owner is root, HIGH otherwise |
+| Unencrypted private key, known owner | CRITICAL if the owner is root, HIGH otherwise |
+| Unencrypted private key under `/opt`/`/srv` (owner unknown) | HIGH |
+| Passphrase-encrypted private key | MEDIUM |
+| SSH host key readable by others | HIGH |
+| `PermitEmptyPasswords yes` | MEDIUM (configuration weakness, not a confirmed login) |
+| Credential store readable by others | HIGH; CRITICAL if it belongs to root |
+| `/etc/fstab` password, `debian.cnf`, systemd `Environment=`, `.env`, `.git/config`, tfstate | HIGH |
+
+## Not reported
+- Files readable only by their owner (keys, stores, configs) — histories are the only
+  owner-only finding.
+- Files inside a directory other users cannot traverse (e.g. a `0644` key in a `0700`
+  home).
+- Group-readable files whose group is empty or an admin group — e.g. RHEL 7/8 host keys
+  `0640 root:ssh_keys` with an empty `ssh_keys` group.
+- Placeholder values (`changeme`, `<token>`, `$VAR`, `xxxx`, `example…`), bare
+  `mysql -p`, `*_FILE`/`*_PATH`-style variable names, `.env.example`-style templates.
+- `PermitEmptyPasswords yes` that sshd never reads (a drop-in with no `Include`), or
+  that comes after an earlier `PermitEmptyPasswords no`.
+
+## Expected output
+Example secrets below are fake.
+
+### Positive — history readable by others
+Assumed: `/home/alice` is `0755`; `/home/alice/.bash_history` is `0644 alice:alice` and
+its line 2 is `mysql -u dbadmin -pFakePw1234 prod`.
+```
+[+] T-18 - Exposed credentials in shell history, SSH keys, and config stores
+[!] /home/alice/.bash_history is readable by any user on the system (0644 alice:alice) and line 2 leaks MySQL CLI inline password (mysql ... -pFakePw1234)
+      severity: HIGH
+      effect: harvest cleartext credentials from another account's command history
+      who:    any user on the system -> alice (and target service credentials)
+      abuse:  chmod 600 /home/alice/.bash_history && sed -i '2d' /home/alice/.bash_history   # defender fix: restrict permissions, purge line, and rotate credential
+```
+Summary line:
+```
+true   T-18   Exposed credentials in shell history, SSH keys, and config stores
+```
+Confirmed findings:
+```
+  T-18 /home/alice/.bash_history is readable by any user on the system (0644 alice:alice) and line 2 leaks MySQL CLI inline password (mysql ... -pFakePw1234) -> harvest cleartext credentials from another account's command history
+  T-18 severity: HIGH
+  T-18 who:     any user on the system -> alice (and target service credentials)
+  T-18 abuse:   chmod 600 /home/alice/.bash_history && sed -i '2d' /home/alice/.bash_history   # defender fix: restrict permissions, purge line, and rotate credential
+       see docs/T-18-exposed-credentials.md
+```
+
+### Positive — world-readable SSH host key
+Assumed: `/etc/ssh/ssh_host_ed25519_key` is `0644 root:root`.
+```
+[!] /etc/ssh/ssh_host_ed25519_key private SSH host key is readable by any user on the system (0644 root:root)
+      severity: HIGH
+      effect: copy the private host key to impersonate this server and machine-in-the-middle its SSH clients; it is not a login key and cannot authenticate to this host
+      who:    any user on the system -> the server's SSH host identity (not a login)
+      abuse:  chmod 600 /etc/ssh/ssh_host_ed25519_key; chown root:root /etc/ssh/ssh_host_ed25519_key   # then regenerate the host key (ssh-keygen -A) and redistribute its public key
+```
+
+### Positive — `PermitEmptyPasswords yes`
+Assumed: `/etc/ssh/sshd_config` contains `PermitEmptyPasswords yes` and no earlier
+setting overrides it.
+```
+[!] /etc/ssh/sshd_config sets 'PermitEmptyPasswords yes'
+      severity: MEDIUM
+      effect: permit passwordless SSH login; exploitable only where a login-capable account has an empty password - a hardening weakness, not a confirmed login
+      who:    remote or local SSH client -> login to any account that also has an empty password hash (if one exists)
+      abuse:  sed -i 's/^[[:space:]]*PermitEmptyPasswords.*/PermitEmptyPasswords no/I' /etc/ssh/sshd_config && systemctl reload sshd   # defender fix
+```
+If the setting is in a drop-in pulled in by `Include`, the path is that drop-in (e.g.
+`/etc/ssh/sshd_config.d/50-local.conf`).
+
+### Clean
+```
+[+] T-18 - Exposed credentials in shell history, SSH keys, and config stores
+```
+```
+false  T-18   Exposed credentials in shell history, SSH keys, and config stores
+```
+
+### Error
+This check never returns `probe.Unavailable`; unreadable files are skipped. `error`
+only appears on a panic.
+
+## Confirm by hand
+```sh
+ls -la /root /home/* ~/.ssh /etc/ssh /etc/fstab
+namei -l <file>                  # ancestor traversal
+getent group <group>             # who is in the reading group
+sshd -T | grep -i permitemptypasswords   # effective sshd setting (as root)
+systemctl cat <service>
+```
+
+## Fix
+- Restrict history and credential files (`chmod 600`), lock home directories
+  (`chmod 700` or `0750`), set `HISTCONTROL=ignorespace`, and **rotate any exposed
+  secret or key**.
+- Host keys: `chmod 600`, `chown root:root`, then regenerate (`ssh-keygen -A`).
+- Move `/etc/fstab` CIFS credentials into a `0600 root:root` file
+  (`credentials=/etc/samba/creds`).
+- Move systemd `Environment=` secrets into a `0600` `EnvironmentFile=` or
+  `LoadCredential=`.
+- Set `PermitEmptyPasswords no`.
+
+## Known limits
+- Most findings put the **defender fix** in the command field, so it prints under the
+  label `abuse:`.
+- History de-duplication is by secret *kind*: a second secret of the same kind is not
+  counted in "(+N more secret line(s))", and a line whose first match is an
+  already-seen kind stops there.
+- Some rendered snippets use a fixed prefix (`mysql ... -p`, `IDENTIFIED BY '…'`) even
+  when the matched command was `mysqldump`, `--password=` or `WITH PASSWORD`.
+- sshd ordering: each file is scanned whole at the position of its first directive, so
+  a `PermitEmptyPasswords no` placed **after** an `Include` in the same file is read
+  before the included file's `yes`. `Match` blocks and `keyword=value` syntax are not
+  handled.
+- An ancestor directory that cannot be stat'ed is assumed traversable.
+- Homes come from local files only (no LDAP/SSSD).
+
+## Tests
+`credexposure_test.go`:
+
+| Test | What it proves |
+|------|----------------|
+| `TestCleanHostIsClear` | Bare `mysql -p`, `0600` host keys, `.env.example`, `credsStore` docker config → clean |
+| `TestWorldReadableBashHistorySecretIsHighAndRedacted` | World-readable history → HIGH, secret shown in clear text (despite the test name) |
+| `TestHistoryInside0700HomeIsMediumNotWorldReadable` | History inside a `0700` home → MEDIUM, not "any user" |
+| `TestZshAndMysqlHistoryFormats` | zsh timestamp prefix and `.mysql_history` `\040` escapes |
+| `TestSudoStdinPipeInExposedHistoryIsCritical` | `… | sudo -S` in exposed history → CRITICAL |
+| `TestPlaceholdersAndVariableRefsIgnored` | Placeholders and `$VAR` ignored |
+| `TestExposedUnencryptedVsEncryptedSSHKeys` | Unencrypted vs encrypted key severity |
+| `TestStrayKeyUsesUserEnumerationAndIsNotRoot` | `/opt`/`/srv` key: owner unknown, not "root" |
+| `TestKeyInside0700HomeNotReported` | Key in a `0700` home not reported |
+| `TestWritableAuthorizedKeysIsCriticalForRoot` | Writable root `authorized_keys` → CRITICAL |
+| `TestSSHDConfigPermitEmptyPasswords` | `PermitEmptyPasswords yes` → MEDIUM |
+| `TestSSHDConfigDropInRequiresInclude` | Drop-in only counts when `Include`d |
+| `TestFstabAndCredentialStores` | `/etc/fstab`, `.netrc`, `.pgpass` |
+| `TestSystemdInlineEnvironmentAndAppSecrets` | `Environment=` secret vs `PASSWORD_FILE`; `.env`; tfstate |
+| `TestHostKeyWithEmptyGroupIsNotFlagged` | `0640 root:ssh_keys` with empty group → clean |
+| `TestExposedHostKeyIsImpersonationNotRootLogin` | World-readable host key → impersonation finding, no root login |
+| `TestHostKeyReadableByRealGroupMemberFires` | Host key readable by a group with a real member → reported |

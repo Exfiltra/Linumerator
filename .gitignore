@@ -1,0 +1,46 @@
+# --- Build output ---------------------------------------------------------
+# The scanner binary built at the repo root (go build -o linumerator .).
+# Anchored with "/" so it cannot match a directory of the same name elsewhere.
+/linumerator
+/linumerator-*
+# Release builds and checksums. Published as GitHub Release assets, never committed.
+/dist/
+/release/
+
+# --- Scanner output -------------------------------------------------------
+# Every run writes a report log to the working directory. A report describes a
+# real host's weaknesses, so it must never be committed.
+linumerator-report-*.log
+
+# --- Go -------------------------------------------------------------------
+*.test
+*.out
+*.prof
+coverage.*
+/vendor/
+go.work
+go.work.sum
+
+# --- Secrets --------------------------------------------------------------
+# Belt and braces: nothing in this repo needs any of these.
+.env
+.env.*
+*.pem
+*.key
+id_rsa*
+id_ed25519*
+compile.txt
+
+# --- Local tool settings --------------------------------------------------
+# Per-user Claude Code settings (local permissions). Shared settings, if ever
+# added, go in .claude/settings.json, which stays tracked.
+.claude/settings.local.json
+
+# --- Editors and OS -------------------------------------------------------
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+desktop.ini
