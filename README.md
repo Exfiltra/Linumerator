@@ -72,7 +72,7 @@ commands. Abuse commands are printed for a human to confirm by hand.
 | T-21 | System security configuration (kernel sysctls, ASLR, SELinux/AppArmor, login.defs) | — | [T-21](docs/T-21-system-security-configuration.md) |
 | T-23 | SSH daemon configuration and writable sshd config files | T1021.004 | [T-23](docs/T-23-sshd-configuration.md) |
 
-T-21 and T-23 are **configuration posture** checks (T-14 and T-22 were folded into T-21). Their findings are mostly LOW or MEDIUM
+T-21 and T-23 are **configuration posture** checks. Their findings are mostly LOW or MEDIUM
 deviations from an expected value (HIGH for an extreme value such as `fs.suid_dumpable=1`
 or `UMASK 000`; CRITICAL only for a writable sshd configuration), so
 `true` in T-01 to T-20 keeps meaning "an escalation path exists". Linumerator assesses and
@@ -257,7 +257,7 @@ checks/registry.go      the check list (ID, ATT&CK ref, name, doc)
 checks/runner.go        runs checks, prints summary/findings, writes the report log
 checks/probe/           filesystem, identity, mount and reporting primitives
 checks/pkg/<check>/     one package per check, each with its own tests
-docs/                   one document per check (T-01 ... T-23; T-14, T-19, T-22 retired); docs/reviews/ holds change reviews
+docs/                   one document per check (T-01 ... T-23); docs/reviews/ holds change reviews
 tools/selftest/         VM self-test harnesses
 ```
 
