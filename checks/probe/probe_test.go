@@ -152,3 +152,33 @@ func TestMountOf(t *testing.T) {
 		}
 	}
 }
+
+func TestConfigTrustHonours(t *testing.T) {
+	// Owner uid 0 unless stated. Verified against sudo/cron/logrotate/doas on
+	// Ubuntu, CentOS, Kali and AlmaLinux (see PROPOSAL-18).
+	cases := []struct {
+		name           string
+		perm           Permission
+		sudo, rootOnly bool
+	}{
+		{"0440 root:root", Permission{Mode: 0o440, UID: 0, GID: 0}, true, true},
+		{"0644 root:root", Permission{Mode: 0o644, UID: 0, GID: 0}, true, true},
+		{"0664 root:root (group-root write)", Permission{Mode: 0o664, UID: 0, GID: 0}, true, false},
+		{"0660 root:root", Permission{Mode: 0o660, UID: 0, GID: 0}, true, false},
+		{"0660 root:other (group write, gid!=0)", Permission{Mode: 0o660, UID: 0, GID: 1001}, false, false},
+		{"0666 root:root (world write)", Permission{Mode: 0o666, UID: 0, GID: 0}, false, false},
+		{"0644 nonroot:root (bad owner)", Permission{Mode: 0o644, UID: 1000, GID: 0}, false, false},
+		{"ACL mode 0660 root:root", Permission{Mode: 0o660, UID: 0, GID: 0}, true, false},
+	}
+	for _, c := range cases {
+		if got := TrustSudo.Honours(c.perm); got != c.sudo {
+			t.Errorf("%s: TrustSudo.Honours = %v, want %v", c.name, got, c.sudo)
+		}
+		if got := TrustRootOnly.Honours(c.perm); got != c.rootOnly {
+			t.Errorf("%s: TrustRootOnly.Honours = %v, want %v", c.name, got, c.rootOnly)
+		}
+		if !TrustNone.Honours(c.perm) {
+			t.Errorf("%s: TrustNone must always honour", c.name)
+		}
+	}
+}

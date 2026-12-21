@@ -92,6 +92,16 @@ func systemCrontab(t probe.Target, file string) []probe.Finding {
 		return nil
 	}
 
+	// cron refuses a system crontab / /etc/cron.d file that is not owned by root or
+	// is group- or world-writable (logging WRONG FILE OWNER / INSECURE MODE / BAD
+	// FILE MODE) and does not run it. So such a file is neither a writable root path
+	// nor a source of live jobs - both would be false positives. Verified on Ubuntu,
+	// CentOS, Kali and AlmaLinux. The scripts a trusted crontab's jobs run are still
+	// checked (jobFindings); the trust rule is on the crontab file, not its targets.
+	if !probe.TrustRootOnly.Honours(perm) {
+		return nil
+	}
+
 	var findings []probe.Finding
 	if f, writable := t.Writable(perm, "add a cron job that runs as root"); writable {
 		f.Command = "echo '* * * * * root cp /bin/bash /tmp/rb; chmod +s /tmp/rb' >> " + file
@@ -110,13 +120,14 @@ func systemCrontab(t probe.Target, file string) []probe.Finding {
 // RHEL layouts (see spoolDirs); directory entries are skipped, so the Debian
 // "crontabs" subdirectory is not treated as a crontab.
 //
-// Note on the writable-file finding below: cron (both cronie and vixie/ISC cron)
-// refuses to load a per-user crontab that is not mode 0600, logging "BAD FILE MODE"
-// and skipping it, so a *group/other-writable* spool crontab does not actually run.
-// WritableFor therefore fires only for a crontab writable through ownership by a
-// non-owner account, which is rare; the job-target scan below is the path that
-// catches the common, genuinely exploitable case (a clean 0600 crontab whose job
-// runs a writable script).
+// Note on the trust gate below: cron (both cronie and vixie/ISC cron) refuses to
+// load a per-user crontab that is group- or world-writable, logging "INSECURE MODE
+// (mode 0600 expected)" / "BAD FILE MODE" and skipping it (VM-verified on Ubuntu,
+// CentOS, Kali, AlmaLinux). A non-owner can only write such a crontab by making it
+// group/other-writable, which is exactly the state cron rejects, so the file-write
+// finding is always a false positive and is suppressed. Jobs are parsed only from a
+// crontab cron would actually run; the job-target scan is the path that catches the
+// genuinely exploitable case (a clean 0600 crontab whose job runs a writable script).
 func spoolCrontabs(t probe.Target) []probe.Finding {
 	var findings []probe.Finding
 	for _, spoolDir := range spoolDirs {
@@ -128,9 +139,9 @@ func spoolCrontabs(t probe.Target) []probe.Finding {
 			file := path.Join(spoolDir, user)
 
 			if perm, ok, _ := t.StatFile(file); ok {
-				if f, writable := t.WritableFor(perm, user, "add a cron job that runs as "+user); writable {
-					f.Command = "echo '* * * * * cp /bin/bash /tmp/rb; chmod +s /tmp/rb' >> " + file
-					findings = append(findings, f)
+				// cron ignores a spool crontab that is group- or world-writable.
+				if perm.Mode&0o022 != 0 {
+					continue
 				}
 			}
 

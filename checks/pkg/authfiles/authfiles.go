@@ -4,12 +4,16 @@
 package authfiles
 
 import (
+	"strconv"
+	"strings"
+
 	"linumerator/checks/probe"
 )
 
-// database is one account file, what writing it buys, and whether world
-// readable counts as a finding. The hash stores leak crackable material; an
-// exposed /etc/passwd is normal and is only a problem once it can be written.
+// database is one account file, what writing it buys, and whether non-root read
+// access counts as a finding. The hash stores leak crackable material; an
+// exposed /etc/passwd or /etc/group is normal and is only a file-permission
+// problem once it can be written.
 type database struct {
 	path        string
 	effect      string
@@ -42,8 +46,33 @@ var databases = []database{
 	},
 }
 
-// Check reports account databases that a non-root audience can modify, and
-// hash stores exposed to every local user.
+// hashBackups are copies of the hash stores that Linux never reads during login,
+// su or sudo. Changing one gives nothing (it only matters if an administrator
+// restores it), so only read access is reported: a readable copy leaks the same
+// crackable hashes as the live file. /etc/passwd- and /etc/group- hold no hashes
+// and are not checked at all. /etc/master.passwd is the BSD hash store; Linux
+// does not read it either, so it is treated the same way.
+var hashBackups = []string{
+	"/etc/shadow-",
+	"/etc/shadow~",
+	"/etc/shadow.bak",
+	"/etc/gshadow-",
+	"/etc/gshadow~",
+	"/etc/master.passwd",
+}
+
+// highRiskGroups are groups whose password hash in /etc/group confers direct
+// or near-direct host takeover via newgrp.
+var highRiskGroups = map[string]bool{
+	"disk":   true,
+	"docker": true,
+	"lxd":    true,
+	"lxc":    true,
+	"shadow": true,
+}
+
+// Check reports writable account databases (and backups), exposed password
+// hash stores, and dangerous account/group records in /etc/passwd and /etc/group.
 func Check() (bool, string) {
 	return scan(probe.System())
 }
@@ -63,18 +92,268 @@ func scan(t probe.Target) (bool, string) {
 			continue
 		}
 
-		// root:root 0644 /etc/shadow hands every hash to local attackers.
-		if db.readMatters && perm.Mode&0o004 != 0 {
-			findings = append(findings, probe.Finding{
-				Path:     perm.Path,
-				Evidence: "is readable by anyone (" + perm.ModeString() + " " + perm.OwnerString() + ")",
-				Actor:    "any user on the system",
-				Gains:    "root (after cracking a hash offline)",
-				Effect:   "collect every password hash on the host for offline cracking",
-				Command:  "cp " + perm.Path + " /tmp/h; john /tmp/h   # or hashcat -m 1800",
-			})
+		if !db.readMatters {
+			continue
+		}
+
+		if f, ok := hashReadExposure(t, perm); ok {
+			findings = append(findings, f)
 		}
 	}
 
+	for _, backup := range hashBackups {
+		perm, ok, _ := t.StatFile(backup)
+		if !ok {
+			continue
+		}
+		if f, ok := hashReadExposure(t, perm); ok {
+			findings = append(findings, f)
+		}
+	}
+
+	findings = append(findings, scanPasswdContents(t)...)
+	findings = append(findings, scanGroupContents(t)...)
+
 	return probe.Verdict(t.Report(findings))
+}
+
+// hashReadExposure reports a hash store that someone other than root can reach and read.
+func hashReadExposure(t probe.Target, perm probe.Permission) (probe.Finding, bool) {
+	// A hash store (live or backup copy) readable by any user, or by a non-admin, non-shadow group
+	// with confirmed unprivileged members, hands its hashes to that audience.
+	// Membership in the dedicated "shadow" group is reported by T-15. Reading
+	// also needs search permission on every directory on the way (Reach).
+	var a probe.Audience
+	if perm.Mode&0o004 != 0 {
+		a.World = true
+	} else if perm.Mode&0o040 != 0 && perm.Group != "" && perm.Group != "root" && perm.Group != "shadow" {
+		if confers, known := t.GroupConfersAccess(perm.Group, "root"); confers && known {
+			a.Group = perm.GroupNameOrDefault()
+		}
+	}
+	r, readable := t.Reach(perm.Path, a, "root")
+	if !readable {
+		return probe.Finding{}, false
+	}
+	evidence := "is readable by " + r.Scope + " (" + perm.ModeString() + " " + perm.OwnerString() + ")"
+	if a.World && r.Limit == "" {
+		evidence = "is readable by anyone (" + perm.ModeString() + " " + perm.OwnerString() + ")"
+	}
+	if r.Limit != "" {
+		evidence += "; " + r.Limit
+	}
+	return probe.Finding{
+		Path:     perm.Path,
+		Evidence: evidence,
+		Actor:    r.Scope,
+		Gains:    "root (after cracking a hash offline)",
+		Effect:   "collect every password hash on the host for offline cracking",
+		Command:  "cp " + perm.Path + " /tmp/h; john /tmp/h   # or hashcat -m 1800",
+	}, true
+}
+
+func scanPasswdContents(t probe.Target) []probe.Finding {
+	data, err := t.Read("/etc/passwd")
+	if err != nil {
+		return nil
+	}
+
+	shadowLocked := shadowLockedAccounts(t)
+	readActor, passwdReadableByUsers := fileReadActor(t, "/etc/passwd")
+
+	var findings []probe.Finding
+	for _, rawLine := range strings.Split(data, "\n") {
+		line := strings.TrimRight(rawLine, "\r")
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if strings.HasPrefix(line, "+") || strings.HasPrefix(line, "-") {
+			continue // NIS compat entry
+		}
+		fields := strings.Split(line, ":")
+		if len(fields) < 7 {
+			continue
+		}
+		name := strings.TrimSpace(fields[0])
+		pw := fields[1]
+		uid, err := strconv.Atoi(fields[2])
+		if err != nil || name == "" {
+			continue
+		}
+		gid, _ := strconv.Atoi(fields[3])
+		shell := strings.TrimSpace(fields[6])
+		acc := probe.Account{Name: name, UID: uid, GID: gid, Home: fields[5], Shell: shell}
+
+		// 1. Non-root UID 0 account.
+		if name != "root" && uid == 0 {
+			locked := isLockedPasswdField(pw) || (pw == "x" && shadowLocked[name])
+			sev := probe.SevHigh
+			if !acc.CanLogIn() || locked {
+				sev = probe.SevMedium
+			}
+			findings = append(findings, probe.Finding{
+				Path:     "/etc/passwd",
+				Evidence: "defines non-root account '" + name + "' with UID 0",
+				Actor:    "account " + name + " (or anyone who compromises it)",
+				Gains:    "root",
+				Effect:   "log in or run processes with UID 0 under a non-root account name (" + name + ")",
+				Command:  "awk -F: '$3==0' /etc/passwd   # investigate extra UID 0 account '" + name + "'",
+				Sev:      sev,
+			})
+		}
+
+		// 2. Empty password field in /etc/passwd.
+		if pw == "" {
+			gains := name
+			sev := probe.SevHigh
+			if uid == 0 {
+				gains = "root"
+				sev = probe.SevCritical
+			}
+			evidence := "account '" + name + "' has an empty password field"
+			if !acc.CanLogIn() {
+				sev = probe.SevLow
+				evidence += " (nologin shell " + shell + ")"
+			}
+			findings = append(findings, probe.Finding{
+				Path:     "/etc/passwd",
+				Evidence: evidence,
+				Actor:    "any user on the system",
+				Gains:    gains,
+				Effect:   "authenticate as " + name + " with no password",
+				Command:  "su - " + name + "   # authenticates without a password",
+				Sev:      sev,
+			})
+			continue
+		}
+
+		// 3. Password hash stored directly in /etc/passwd.
+		if passwdReadableByUsers && !isSafePasswdField(pw) {
+			gains := name + " (after cracking hash offline)"
+			sev := probe.SevMedium
+			if uid == 0 {
+				gains = "root (after cracking hash offline)"
+				sev = probe.SevHigh
+			}
+			findings = append(findings, probe.Finding{
+				Path:     "/etc/passwd",
+				Evidence: "stores a password hash directly in /etc/passwd for account '" + name + "'",
+				Actor:    readActor,
+				Gains:    gains,
+				Effect:   "read password hash for '" + name + "' directly from /etc/passwd and crack it offline",
+				Command:  "awk -F: '$1==\"" + name + "\"' /etc/passwd > /tmp/pw && john /tmp/pw   # fix: pwconv",
+				Sev:      sev,
+			})
+		}
+	}
+	return findings
+}
+
+func scanGroupContents(t probe.Target) []probe.Finding {
+	data, err := t.Read("/etc/group")
+	if err != nil {
+		return nil
+	}
+	readActor, groupReadableByUsers := fileReadActor(t, "/etc/group")
+	if !groupReadableByUsers {
+		return nil
+	}
+
+	var findings []probe.Finding
+	for _, rawLine := range strings.Split(data, "\n") {
+		line := strings.TrimRight(rawLine, "\r")
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if strings.HasPrefix(line, "+") || strings.HasPrefix(line, "-") {
+			continue // NIS compat entry
+		}
+		fields := strings.Split(line, ":")
+		if len(fields) < 4 {
+			continue
+		}
+		groupName := strings.TrimSpace(fields[0])
+		pw := fields[1]
+		if _, err := strconv.Atoi(fields[2]); err != nil || groupName == "" {
+			continue
+		}
+		if isSafeGroupPasswdField(pw) {
+			continue
+		}
+
+		// 4. Password hash stored directly in /etc/group.
+		sev := probe.SevMedium
+		if probe.AdminGroups[groupName] || highRiskGroups[groupName] {
+			sev = probe.SevHigh
+		}
+		findings = append(findings, probe.Finding{
+			Path:     "/etc/group",
+			Evidence: "stores a password hash directly in /etc/group for group '" + groupName + "'",
+			Actor:    readActor,
+			Gains:    "group " + groupName + " (after cracking group hash offline)",
+			Effect:   "crack group password hash from /etc/group and join group '" + groupName + "' via newgrp",
+			Command:  "awk -F: '$1==\"" + groupName + "\"' /etc/group > /tmp/grp && john /tmp/grp   # then: newgrp " + groupName + " (fix: grpconv)",
+			Sev:      sev,
+		})
+	}
+	return findings
+}
+
+func isLockedPasswdField(pw string) bool {
+	return strings.HasPrefix(pw, "!") || strings.HasPrefix(pw, "*")
+}
+
+func isSafePasswdField(pw string) bool {
+	return pw == "x" || isLockedPasswdField(pw)
+}
+
+func isSafeGroupPasswdField(pw string) bool {
+	return pw == "" || pw == "x" || isLockedPasswdField(pw)
+}
+
+func shadowLockedAccounts(t probe.Target) map[string]bool {
+	data, err := t.Read("/etc/shadow")
+	if err != nil {
+		return nil
+	}
+	locked := map[string]bool{}
+	for _, rawLine := range strings.Split(data, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		fields := strings.Split(line, ":")
+		if len(fields) < 2 {
+			continue
+		}
+		if isLockedPasswdField(fields[1]) {
+			locked[fields[0]] = true
+		}
+	}
+	return locked
+}
+
+func fileReadActor(t probe.Target, filePath string) (string, bool) {
+	perm, ok, _ := t.StatFile(filePath)
+	if !ok {
+		return "", false
+	}
+	var a probe.Audience
+	if perm.Mode&0o004 != 0 {
+		a.World = true
+	} else if perm.Mode&0o040 != 0 && perm.GID != 0 && perm.Group != "" && perm.Group != "root" {
+		if confers, known := t.GroupConfersAccess(perm.Group, "root"); confers && known {
+			a.Group = perm.GroupNameOrDefault()
+		}
+	}
+	if !a.World && a.Group == "" && perm.UID != 0 && perm.Owner != "" && perm.Owner != "root" {
+		a.Owner = perm.Owner
+	}
+	r, ok := t.Reach(perm.Path, a, "root")
+	if !ok {
+		return "", false
+	}
+	return r.Scope, true
 }

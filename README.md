@@ -1,7 +1,7 @@
 # Linumerator
 
 A Linux privilege-escalation scanner that reports **confirmed, exploitable paths** rather than
-everything that might be interesting. Each of its 18 checks gives a clear verdict. Each finding
+everything that might be interesting. Each of its 20 checks gives a clear verdict. Each finding
 says who can abuse it, what identity they end up with, how severe that is, and the exact command
 that shows it.
 
@@ -18,7 +18,7 @@ commands. Abuse commands are printed for a human to confirm by hand.
 "could not check" as "clean".</sub></p>
 
 > **Authorised use only.** Run linumerator on systems you own or are explicitly authorised to
-> assess, for example in a penetration test, an internal audit or a hardening review.
+> assess, for example in a penetration test, an internal audit or a security configuration review.
 
 ---
 
@@ -64,11 +64,20 @@ commands. Abuse commands are printed for a human to confirm by hand.
 | T-11 | Writable login and boot profiles | T1546.004 | [T-11](docs/T-11-writable-login-profiles.md) |
 | T-12 | Docker privilege escalation | TA0004 | [T-12](docs/T-12-docker-privilege-escalation.md) |
 | T-13 | NFS exports without root squash | — | [T-13](docs/T-13-nfs-root-squash.md) |
-| T-14 | ASLR status | — | [T-14](docs/T-14-aslr-status.md) |
 | T-15 | Privileged group membership (lxd/lxc, disk, libvirt, incus-admin, microk8s, adm, shadow, …) | TA0004 | [T-15](docs/T-15-privileged-groups.md) |
 | T-16 | Writable directories on the command search path | T1574.007 | [T-16](docs/T-16-writable-path-dirs.md) |
 | T-17 | Permissive or writable doas configuration | T1548.003 | [T-17](docs/T-17-doas-configuration.md) |
-| T-18 | Exposed credentials in shell history, SSH keys and config stores | T1552 | [T-18](docs/T-18-exposed-credentials.md) |
+| T-18 | Exposed credentials in shell history, SSH keys, config stores and process command lines | T1552 | [T-18](docs/T-18-exposed-credentials.md) |
+| T-20 | Writable critical root configuration (sudoers, PAM, polkit, udev, hooks, GRUB) | T1556.003 | [T-20](docs/T-20-writable-critical-configs.md) |
+| T-21 | System security configuration (kernel sysctls, ASLR, SELinux/AppArmor, login.defs) | — | [T-21](docs/T-21-system-security-configuration.md) |
+| T-23 | SSH daemon configuration and writable sshd config files | T1021.004 | [T-23](docs/T-23-sshd-configuration.md) |
+
+T-21 and T-23 are **configuration posture** checks (T-14 and T-22 were folded into T-21). Their findings are mostly LOW or MEDIUM
+deviations from an expected value (HIGH for an extreme value such as `fs.suid_dumpable=1`
+or `UMASK 000`; CRITICAL only for a writable sshd configuration), so
+`true` in T-01 to T-20 keeps meaning "an escalation path exists". Linumerator assesses and
+reports. Remediation is left to the auditor, who works from the evidence, the `fix:`
+hint on each finding and the "Fix" section of each check document.
 
 Each document in [`docs/`](docs/) covers four things:
 - what the check looks for
@@ -136,7 +145,7 @@ identity gained and the strongest capability the finding gives.
 | Write files | HIGH | MEDIUM |
 | Read files | MEDIUM | LOW |
 | Control of a path that a privileged process runs (writable script, unit, binary) | CRITICAL | HIGH |
-| Host-hardening note (no actor, no victim, e.g. ASLR) | LOW | — |
+| Host configuration note (no actor, no victim, e.g. ASLR, sysctl values) | LOW | — |
 
 ---
 
@@ -185,9 +194,9 @@ the evidence behind it.
 ### Where Linumerator is the better fit
 
 - **Reports that people act on.** Each line is a verdict with evidence, an actor, an impact rating
-  and a confirmation command. That makes it suitable for an audit finding, a hardening ticket or a
+  and a confirmation command. That makes it suitable for an audit finding, a remediation ticket or a
   CI gate, rather than a dump that someone has to triage.
-- **Fewer false positives.** It resolves group membership, mount options, sudoers semantics
+- **Fewer false positives.** It resolves group membership, parent-directory reachability, mount options, sudoers semantics
   (aliases, `!cmd` denials, `NOEXEC`), systemd drop-in precedence and daemon configuration includes
   before reporting. Broad enumerators tend to report the raw signal instead, such as "group-writable
   file" or "sudo rule present", and leave the analyst to decide whether it is exploitable.
@@ -207,7 +216,7 @@ the evidence behind it.
   lead and will triage by hand.
 
 A practical workflow is to run linumerator for the confirmed, prioritised findings, and to run a
-broad enumerator alongside it for leads outside linumerator's 18 checks.
+broad enumerator alongside it for leads outside linumerator's 20 checks.
 
 ---
 
@@ -248,7 +257,7 @@ checks/registry.go      the check list (ID, ATT&CK ref, name, doc)
 checks/runner.go        runs checks, prints summary/findings, writes the report log
 checks/probe/           filesystem, identity, mount and reporting primitives
 checks/pkg/<check>/     one package per check, each with its own tests
-docs/                   one document per check (T-01 ... T-18)
+docs/                   one document per check (T-01 ... T-23; T-14, T-19, T-22 retired); docs/reviews/ holds change reviews
 tools/selftest/         VM self-test harnesses
 ```
 

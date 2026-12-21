@@ -7,6 +7,8 @@
 /dist/
 /release/
 
+/docs/reviews/
+
 # --- Scanner output -------------------------------------------------------
 # Every run writes a report log to the working directory. A report describes a
 # real host's weaknesses, so it must never be committed.

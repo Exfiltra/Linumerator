@@ -103,6 +103,8 @@ The wildcard finding sets `Sev: probe.SevHigh` explicitly (`cron.go`, `wildcardF
 | Directory entries in the spool directories (so the Debian `crontabs/` and SUSE `tabs/` subdirectories are not read as crontabs when `/var/spool/cron` is listed, and no crontab is scanned twice) | `spoolCrontabs` |
 | Group-write where the group is `root`, the victim's own group, an admin group (`sudo`, `wheel`, `admin`, `root`) or a group with no non-root member | `probe.Target.Writers` / `GroupConfersAccess` |
 | Any writable mode on a read-only mount | `probe.Target.Writers` (`MountOf(...).ReadOnly()`) |
+| **A writable `/etc/crontab` or `/etc/cron.d/*` file, and its jobs, when the file is not owned by root or is group-/world-writable** — cron refuses it (`WRONG FILE OWNER` / `INSECURE MODE` / `BAD FILE MODE`) and never runs it, so neither the file-write nor its jobs are a path (`systemCrontab`, `probe.TrustRootOnly`). The scripts a *trusted* crontab's jobs run are still checked. | VM-verified (Ubuntu, CentOS, Kali, AlmaLinux) |
+| **A group- or world-writable per-user spool crontab, and its jobs** — cron requires mode `0600` and skips anything looser, so a non-owner can never write a spool crontab that runs (`spoolCrontabs`, `mode & 0o022`). | same |
 
 ## Expected output
 

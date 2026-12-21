@@ -171,6 +171,44 @@ func (p Permission) GroupWritable() bool { return p.Mode&0o020 != 0 }
 // letting one user delete another's files.
 func (p Permission) Sticky() bool { return p.Mode&os.ModeSticky != 0 }
 
+// ConfigTrust models how a privileged program decides whether to load one of its
+// own configuration files. Several programs refuse a config file that an
+// unprivileged user could have altered, so a writable such file is not a real
+// escalation path: the program never acts on the change. Verified on Ubuntu,
+// CentOS, Kali and AlmaLinux.
+type ConfigTrust int
+
+const (
+	// TrustNone: the program acts on its config regardless of owner or mode
+	// (PAM, udev, systemd, sshd, Polkit, package-manager hooks). Never suppress.
+	TrustNone ConfigTrust = iota
+	// TrustSudo: sudo/visudo load a sudoers file only when it is owned by uid 0,
+	// is not world-writable, and is group-writable only by group root (gid 0).
+	TrustSudo
+	// TrustRootOnly: cron, logrotate and doas are stricter than sudo - they
+	// require owner uid 0 and refuse any group- or world-writable file (no gid-0
+	// exemption).
+	TrustRootOnly
+)
+
+// Honours reports whether a program with this trust model would load a config
+// file in the given permission state. TrustNone always returns true. An ACL write
+// grant sets the group-writable mode bit, so TrustRootOnly rejects it and TrustSudo
+// accepts it only on a root:root file - matching the observed program behaviour.
+func (ct ConfigTrust) Honours(p Permission) bool {
+	switch ct {
+	case TrustSudo:
+		if p.UID != 0 || p.WorldWritable() {
+			return false
+		}
+		return !p.GroupWritable() || p.GID == 0
+	case TrustRootOnly:
+		return p.UID == 0 && !p.WorldWritable() && !p.GroupWritable()
+	default:
+		return true
+	}
+}
+
 // SetidLabel names which set-id bits the file carries: "setuid", "setgid", or
 // "setuid+setgid". It is only meaningful on a file that has at least one of them.
 func (p Permission) SetidLabel() string {
@@ -244,9 +282,22 @@ func writerScope(perm Permission, groupWrites, worldWrites, ownerWrites bool) (s
 //
 // Callers that have a Target should prefer this over the pure Writers; the pure
 // function remains for contexts with no group database (and for unit tests).
+//
+// Writers is also reachability-aware (see Reach): the audience is narrowed to the
+// accounts that can search every directory on the way to the path, and for a
+// directory the writer also needs search permission on the directory itself
+// (creating or renaming an entry needs write AND execute). The evidence for a
+// narrowed audience comes from WritersReach, which also returns the limit note.
 func (t Target) Writers(perm Permission, victim string) (scope string, ownerControls bool, ok bool) {
+	r, ok := t.WritersReach(perm, victim)
+	return r.Scope, r.OwnerOnly, ok
+}
+
+// WritersReach is Writers with the reachability note (Reached.Limit) that explains
+// a narrowed audience.
+func (t Target) WritersReach(perm Permission, victim string) (Reached, bool) {
 	if t.MountOf(perm.Path).ReadOnly() {
-		return "", false, false // a read-only mount cannot be written, whatever the mode
+		return Reached{}, false // a read-only mount cannot be written, whatever the mode
 	}
 	groupWrites := perm.GroupWritable() && perm.Group != "root" && perm.Group != victim
 	if groupWrites {
@@ -255,8 +306,28 @@ func (t Target) Writers(perm Permission, victim string) (scope string, ownerCont
 		}
 	}
 	worldWrites := perm.WorldWritable()
+	if perm.IsDir {
+		// Adding or renaming an entry needs write and search on the directory.
+		worldWrites = worldWrites && perm.Mode&0o001 != 0
+		groupWrites = groupWrites && perm.Mode&0o010 != 0
+	}
 	ownerWrites := perm.Owner != "" && perm.Owner != "root" && perm.Owner != victim
-	return writerScope(perm, groupWrites, worldWrites, ownerWrites)
+
+	// Group and world writers first; the owner is the writer only when nobody else
+	// is, matching writerScope ("its owner X" means "only its owner").
+	if worldWrites || groupWrites {
+		a := Audience{World: worldWrites}
+		if groupWrites {
+			a.Group = perm.GroupNameOrDefault()
+		}
+		if r, ok := t.Reach(perm.Path, a, victim); ok {
+			return r, true
+		}
+	}
+	if !ownerWrites {
+		return Reached{}, false
+	}
+	return t.Reach(perm.Path, Audience{Owner: perm.Owner}, victim)
 }
 
 // GroupNameOrDefault renders the group name, or its numeric id.

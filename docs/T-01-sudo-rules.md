@@ -12,12 +12,21 @@ to another ordinary user named in the run-as list.
 - `/etc/sudoers` and every regular file in `/etc/sudoers.d`, except the names sudo
   itself ignores: anything containing a `.` or ending in `~` (`ignored`). A missing
   `/etc/sudoers.d` is fine.
-- If none of those files can be read (the normal case for an unprivileged user, since
-  `/etc/sudoers` is `0440 root:root`), it falls back to `sudo -n -l`. That lists the
-  *current user's* rules, with groups and aliases already expanded. sudo prints them
-  only when at least one of the user's rules is `NOPASSWD`. Otherwise it asks for a
-  password, prints nothing usable, and the check returns `Unavailable`. Findings from
-  this route use `sudo -l` as their path.
+- If `/etc/sudoers` itself cannot be read (the normal case for an unprivileged user,
+  since it is `0440 root:root`), the check runs `sudo -n -l`, **even when some
+  `/etc/sudoers.d` files are readable**. A readable drop-in is only part of the policy.
+  Before this change (VM-verified on Ubuntu 16.04, 2026-12-21), a world-readable
+  `Defaults` drop-in stopped the fallback, and the user's own `NOPASSWD: /usr/bin/find`
+  rule in an unreadable drop-in was missed. `sudo -n -l` lists the *current user's*
+  rules from every file, with groups and aliases already expanded. sudo prints them only
+  when at least one of the user's rules is `NOPASSWD`; findings from this route use
+  `sudo -l` as their path.
+- If `sudo -n -l` gives nothing, but drop-ins with active (non-empty, non-`#`) content
+  were readable (`hasActiveSudoersContent`), those drop-ins are analysed and the policy
+  is marked **partial**. A partial policy with no finding returns `Unavailable`
+  ("only readable /etc/sudoers.d files were analysed"), never a clean `false`. A
+  comments-only file such as `/etc/sudoers.d/README` does not count. With no readable
+  active content at all, the check returns `Unavailable` as before.
 - For host matching (file mode only): `/etc/hostname`, and the output of `hostname`,
   `hostname -f`, `hostname -A` and `hostname -I`.
 
@@ -56,7 +65,20 @@ to another ordinary user named in the run-as list.
     `hostname -A` aliases, `localhost` and `localhost.localdomain`.
   - IPs and CIDRs are compared against `hostname -I`.
 
-**Analysis** (`scanSudo`, analyze.go). For each rule, each victim, each granted command
+**Analysis** (`scanSudo`, analyze.go).
+
+First, **sudoers policy exposure** (`sudoersExposureFindings`)
+checks `/etc/sudoers` and every non-ignored regular file in `/etc/sudoers.d`
+(`t.StatFile`). When a file can be read, contains at least one active (non-empty,
+non-`#`) line, and is readable by a non-admin audience — world-readable
+(`perm.Mode&0o004 != 0`), group-readable (`perm.Mode&0o040 != 0`) by a non-`root` group
+for which `t.GroupConfersAccess(perm.Group, "root")` is `(known && confers)` (the same
+rule T-09 uses: membership that cannot be confirmed is not reported), or owned
+by a non-root user (`perm.UID != 0 && perm.Owner != "" && perm.Owner != "root"`) — T-01
+emits a `LOW`-severity finding on that file path (`T-02` / `scanPreload` does not emit
+exposure findings).
+
+Next, for each rule, each victim, each granted command
 and each user token:
 
 1. **Victims** (`victims`): the run-as list, or `root` when it is empty. `ALL` maps to
@@ -116,19 +138,21 @@ and each user token:
      it becomes "members of group G (no members currently)" (a latent grant). If every
      member is an admin user, the rule produces no actor.
    - A plain user becomes "user U", unless U is an admin user.
-6. Findings are deduplicated on actor + victim + evidence, then sorted by victim, then
-   by evidence (`dedupeAndSort`).
+6. Findings are deduplicated on path + actor + victim + evidence, then sorted by victim,
+   then by path, then by evidence (`dedupeAndSort`).
 
 ## Severity
 
-T-01 never sets `Finding.Sev`, so severity is always computed from the capabilities and
-the victim (`probe.Finding.Severity`):
+Rule-escalation findings leave `Finding.Sev` unset, so their severity is computed from
+the capabilities and the victim (`probe.Finding.Severity`). Sudoers policy exposure
+findings (`sudoersExposureFindings`) explicitly set `Finding.Sev = probe.SevLow` (**LOW**):
 
-| Capabilities left after filtering | Victim root | Victim another user |
+| Finding / Capabilities left after filtering | Victim root | Victim another user |
 |---|---|---|
 | any exec class (`ALL` shell, GTFOBins shell/command/inherit/..., pager `inherit`, writable-binary shell) | CRITICAL | HIGH |
 | best is write (`file-write`, `upload`), e.g. a `NOEXEC:` `find`, or `sudoedit` of a sensitive file | HIGH | MEDIUM |
 | best is read (`file-read`, `download`), e.g. a `NOEXEC:` `vim` | MEDIUM | LOW |
+| readable `/etc/sudoers` or `/etc/sudoers.d/<file>` with active policy (`SevLow`) | LOW | LOW |
 
 ## Not reported
 
@@ -163,6 +187,19 @@ the victim (`probe.Finding.Severity`):
 - **Binaries only the victim can write**: e.g. `alice ALL=(svc) /opt/svc.sh` with the
   script owned by `svc`, mode 0755 (`WritableFor(perm, victim, ...)`).
 - **Ignored drop-ins**: `/etc/sudoers.d` files with a `.` or a trailing `~` in their names.
+- **Untrusted sudoers sources**: `/etc/sudoers` or a drop-in that sudo itself would
+  refuse — world-writable, not owned by uid 0, or group-writable by a non-root group
+  (`sudoersHonoured`, `probe.TrustSudo`). sudo ignores such a file, so its rules are
+  not live; parsing them would report a NOPASSWD rule that never takes effect. A
+  world-writable `/etc/sudoers` disables sudo entirely, so the main file being
+  untrusted drops to the `sudo -n -l` fallback and, failing that, `error` — never a
+  fabricated policy. Verified on Ubuntu, CentOS, Kali and AlmaLinux. (The separate
+  low-severity "sudoers readable by others" finding is independent of this.)
+- **Stock sudoers file modes (`0440`)**: `/etc/sudoers` and `/etc/sudoers.d/*` at `0440`
+  owned by `root:root`, `root:<admin-group>` (`sudo`, `wheel`, `admin`), or a group with
+  no unprivileged members (`GroupConfersAccess` returns `false, true`).
+- **Comments-only or empty sudoers files**: e.g. `/etc/sudoers.d/README` at `0644`
+  containing only `#` comments and blank lines (`hasActiveSudoersContent` is false).
 
 ## Expected output
 
@@ -249,6 +286,19 @@ The capability label is the generic `write any file`; the command line names the
 exact file(s) the grant covers. For a non-root victim (e.g. `(bob) sudoedit
 /home/bob/.profile`) the command carries `-u bob` and the severity is MEDIUM.
 
+### Positive — Readable sudoers drop-in
+
+Assumed input: `/etc/sudoers.d/custom` is `0644 root:root` and contains
+`Defaults lecture=never`:
+
+```
+[!] /etc/sudoers.d/custom is readable by any user on the system (0644 root:root), exposing sudoers policy
+      severity: LOW
+      effect: read sudoers policy rules directly without authenticating to sudo
+      who:    any user on the system -> sudoers policy contents (allowed commands, run-as accounts and NOPASSWD rules)
+      abuse:  cat /etc/sudoers.d/custom   # confirm exposure (fix: chmod 0440 /etc/sudoers.d/custom && chown root:root /etc/sudoers.d/custom)
+```
+
 ### Clean
 
 Assumed input:
@@ -267,6 +317,24 @@ root ALL=(ALL:ALL) ALL
 false  T-01   Sudo rules that allow privilege escalation
 ```
 
+### Positive: `sudo -n -l` with a readable drop-in (VM-verified)
+
+Captured on Ubuntu 16.04 (2026-12-21), scanning as the non-admin seed user `zzlinum`.
+`/etc/sudoers` is `0440`, `/etc/sudoers.d/zz-linum-rule` (`0440`) holds
+`zzlinum ALL=(root) NOPASSWD: /usr/bin/find`, and `/etc/sudoers.d/zz-linum-defaults`
+(`0644`) holds `Defaults:zzlinum !lecture`. Before the fix, only the LOW exposure was
+reported. After it:
+
+```text
+[!] sudo -l user zzlinum may run '/usr/bin/find' as root with no password
+      severity: CRITICAL
+[!] /etc/sudoers.d/zz-linum-defaults is readable by any user on the system (0644 root:root), exposing sudoers policy
+      severity: LOW
+```
+
+On CentOS Stream 10, `/etc/sudoers.d` is `0750`, so the non-admin user cannot list it.
+The fallback ran there before and after the fix, and reported the `find` rule.
+
 ### Unavailable
 
 Assumed state: `/etc/sudoers` and `/etc/sudoers.d/*` are unreadable, and `sudo -n -l`
@@ -283,6 +351,13 @@ required`):
 error  T-01   Sudo rules that allow privilege escalation
 ```
 
+Partial policy (main file unreadable, `sudo -n -l` empty, a readable but not exposed
+drop-in, no finding):
+
+```text
+[error] could not complete: /etc/sudoers is not readable and 'sudo -n -l' gave nothing; only readable /etc/sudoers.d files were analysed, so rules in the unreadable files are unknown; run as root, or run 'sudo -l' by hand
+```
+
 ## Confirm by hand
 
 - As root: `cat /etc/sudoers /etc/sudoers.d/*` and `sudo -l -U <user>`. As the user: `sudo -l`.
@@ -292,6 +367,8 @@ error  T-01   Sudo rules that allow privilege escalation
 - Look the program up on GTFOBins. Check whether its arguments are pinned.
 - For a writable-binary finding: `ls -l <binary>` and check who other than the run-as
   account can write it.
+- For a sudoers exposure finding: `stat -c '%n %a %U:%G' /etc/sudoers /etc/sudoers.d/*`
+  and verify the file contains active non-comment directives (`grep -vE '^\s*(#|$)' <file>`).
 
 ## Exploit
 
@@ -317,6 +394,8 @@ systemd sets `SYSTEMD_PAGERSECURE`).
   (this blocks exec escapes only, not file read/write).
 - Make target binaries writable only by root.
 - Never grant `ALL` to non-admins.
+- Restrict `/etc/sudoers` and every file in `/etc/sudoers.d` to `0440 root:root`
+  (`chmod 0440 /etc/sudoers /etc/sudoers.d/* && chown root:root /etc/sudoers /etc/sudoers.d/*`).
 
 ## Known limits
 
@@ -338,8 +417,9 @@ systemd sets `SYSTEMD_PAGERSECURE`).
 - **Negated hosts are treated as positive.** `ALL, !thishost` is kept.
 - **FQDN mismatches drop rules.** A rule naming the FQDN is dropped when only the short
   name can be resolved.
-- **The finding path never names the drop-in.** It is always `/etc/sudoers`, even for a
-  rule in `/etc/sudoers.d/<file>`.
+- **Rule finding paths do not name the drop-in.** Escalation-rule findings always report
+  `/etc/sudoers` (or `sudo -l`), even when the rule came from `/etc/sudoers.d/<file>`
+  (policy-exposure findings do report the exact `/etc/sudoers.d/<file>` path).
 - **Not followed or not recognised:** `@include`/`@includedir` outside `/etc/sudoers.d`,
   digest-prefixed specs (`sha256:... /path`), and inline `#` comments.
 - **`sudoedit` sensitivity is a fixed list.** Only the paths in `sensitiveEditTargets`
@@ -414,5 +494,13 @@ systemd sets `SYSTEMD_PAGERSECURE`).
 - `TestScopedNoexecSuppressesFindForThatUser`: `Defaults:alice noexec` removes `find . -exec`.
 - `TestPerCommandNoexecSuppressesBreakout`: `Defaults!/usr/bin/find noexec` removes the break-out.
 - `TestExecTagReenablesUnderGlobalNoexec`: `EXEC:` re-enables find under a global noexec.
+- `TestWorldReadableSudoersDropInReported`: a `0644` drop-in with active `Defaults` is reported at `LOW` severity (and ignored by `scanPreload`).
+- `TestWorldReadableCommentsOnlyReadmeNotReported`: a `0644` comments-only `/etc/sudoers.d/README` is not reported.
+- `TestStockModeRootAndAdminGroupNotReported`: `0440 root:root`, `0440 root:sudo`, and `0440` on an empty group are not reported.
+- `TestGroupReadableSudoersNonAdminGroupReported`: `0440 root:devs` when `devs` contains unprivileged user `alice` is reported at `LOW` severity.
+- `TestExposedDropInReportedWhenMainSudoersMissing`: a readable `0644` drop-in with active content is reported even when `/etc/sudoers` is absent/unreadable and `sudo -n -l` is unavailable.
+- `TestReadableDropInDoesNotSuppressSudoListFallback`: regression for the VM finding; the `sudo -l` rule (find, CRITICAL) and the `0644` drop-in exposure are both reported.
+- `TestPartialPolicyWithoutFindingsIsUnavailable`: T-01 and T-02 return `Unavailable` with the partial-policy message.
+- `TestGroupReadableSudoersUnknownMembershipNotReported`: a `0440` file owned by a GID missing from `/etc/group` is not reported.
 
 The LD_PRELOAD tests in the same file belong to T-02.

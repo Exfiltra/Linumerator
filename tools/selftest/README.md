@@ -1,13 +1,50 @@
 # linumerator self-test harnesses
 
-Two pairs of scripts that plant real privilege-escalation scenarios on a
-**disposable VM** and then remove them. Both are distro-aware (Debian/Ubuntu vs
+Three pairs of scripts that plant real privilege-escalation scenarios on a
+**disposable VM** and then remove them. All are distro-aware (Debian/Ubuntu vs
 RHEL/CentOS) and end with a drift check.
 
 > **VM only.** These scripts create users and real misconfigurations (writable
 > system files, setuid binaries, sudoers/doas rules, weakened sysctls). Run them only
 > on a throwaway host, and always run the matching revert script afterwards. All
-> four need root.
+> scripts need root.
+
+## `impacttest.sh` / `impacttest-revert.sh` — end-to-end impact verification (all 20 checks)
+
+Plants misconfigurations (plus selected negative controls) for every check in
+`checks/registry.go` (`T-01`..`T-23`), runs the scanner (`SCAN`), and executes a
+**benign, non-destructive OS-level verification** as the stated actor (`IMPACT`) to
+confirm whether the stated impact actually occurs on the host. It prints a summary
+matrix and calls out any **IMPACT MISMATCH** (`SCAN=PASS` and `IMPACT=FAIL`).
+
+```sh
+sudo ./impacttest.sh /path/to/linumerator                        # all 20 checks + auto-revert
+sudo ./impacttest.sh /path/to/linumerator --only T-01,T-07,T-21  # subset of checks
+sudo ./impacttest.sh /path/to/linumerator --no-wait              # skip waiting for cron tick
+sudo ./impacttest.sh /path/to/linumerator --no-revert            # keep state for inspection
+sudo ./impacttest-revert.sh                                      # undo + zero-drift check
+```
+
+Default binary path is `/opt/linumerator` if none is given. Optional prerequisites
+(`gcc`, `setcap`/`getcap`, `readelf`, `docker`, `exportfs`/`nfs-server`, `doas`,
+`pamtester`, `udevadm`, `systemd`) are auto-detected without installing packages;
+missing prerequisites are reported as `SKIP`.
+
+Safety & isolation:
+- Uses only benign canary files (`0400`) and UID marker files under `/opt/st_impact/`.
+  No interactive shells, no password changes, no live `sshd` restarts, and raw-syscall
+  constructors for `LD_PRELOAD` / `ld.so.preload` tests.
+- Runs in two phases: **Phase A** plants non-interfering checks together; **Phase B**
+  isolates sensitive/mutually-interfering checks (`T-09`, `T-10`, `T-15d`, `T-17b`,
+  `T-20`, `T-21`, `T-23`) and restores each immediately after verification.
+- Backs up original modes, sysctls, config files, and `/etc/{passwd,group,shadow,gshadow,subuid,subgid}`
+  along with their `-` backup files (per `CHANGE-12`) under `/opt/st_impact/.orig/`.
+
+Test users: `stimp_sudo` (non-admin rule user), `stimp_adm` (`sudo`/`wheel` for `T-03`),
+`stimp_low` (unprivileged actor), `stimp_vic` (non-root target victim), and `stimp_mem`
+(group-membership user).
+
+Exit status: `0` when zero `SCAN=FAIL` and zero `IMPACT=FAIL`; `1` otherwise.
 
 ## `fulltest.sh` / `fulltest-revert.sh` — every check (T-01..T-18)
 

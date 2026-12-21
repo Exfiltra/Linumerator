@@ -181,8 +181,8 @@ mkdir -p "$ROOT/t13"
 printf '%s/t13 *(rw,no_root_squash)\n' "$ROOT" >> /etc/exports
 say "POSITIVE: $ROOT/t13 exported rw,no_root_squash to the world"
 
-# ---------------------------------------------------------------- T-14 ASLR
-hd "T-14 ASLR  (see as: anyone)"
+# ---------------------------------------------------------------- T-21 ASLR (was T-14)
+hd "T-21 ASLR, system security configuration  (see as: anyone)"
 save_val /proc/sys/kernel/randomize_va_space
 echo 0 > /proc/sys/kernel/randomize_va_space && say "POSITIVE: randomize_va_space=0 (ASLR disabled)"
 
@@ -274,7 +274,7 @@ cat <<'EOF'
  T-11   any     DETECT: /etc/profile.d/st_t11.sh world-writable
  T-12   any     DETECT: stmem in docker group
  T-13   any     DETECT: /opt/st/t13 rw,no_root_squash
- T-14   any     DETECT: ASLR disabled
+ T-21   any     DETECT: ASLR disabled (randomize_va_space=0, LOW; T-14 retired)
  T-15   any     DETECT: stmem in disk + adm;  FP #8: staff must NOT = root;  NEG: vendor adm quiet
  T-16   any     DETECT: /usr/local/sbin world-writable
  T-17   any     DETECT: 'permit nopass stt01 as root';  FP #9: id + denied-vim must NOT be flagged

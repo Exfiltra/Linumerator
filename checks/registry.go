@@ -11,14 +11,18 @@
 //	T-07..T-08  scheduled exec   (cron, systemd)
 //	T-09..T-11  writable files   (account DBs, ld.so.preload, login profiles)
 //	T-12..T-13  remote/container (docker, NFS)
-//	T-14        host hardening   (ASLR)
 //	T-15        privileged groups (lxd/lxc, disk, adm, shadow, video)
 //	T-16..T-17  escalation config (writable PATH dirs, doas)
-//	T-18        credential hygiene (histories, SSH keys, credential & config stores)
+//	T-18        credential hygiene (histories, SSH keys, credential & config stores, process cmdlines)
+//	T-20        writable critical root configuration
+//	T-21        system security configuration (kernel sysctls, ASLR, MAC, login.defs)
+//	T-23        sshd configuration
+//
+// Retired IDs are not reused: T-14 (ASLR) and T-22 (mount/MAC/login.defs) were
+// folded into T-21; T-19 was withdrawn.
 package checks
 
 import (
-	"linumerator/checks/pkg/aslr"
 	"linumerator/checks/pkg/authfiles"
 	capabilitiespkg "linumerator/checks/pkg/capabilities"
 	"linumerator/checks/pkg/credexposure"
@@ -30,11 +34,14 @@ import (
 	"linumerator/checks/pkg/loginprofiles"
 	"linumerator/checks/pkg/nfsexports"
 	"linumerator/checks/pkg/pathdirs"
+	"linumerator/checks/pkg/sshdconfig"
 	"linumerator/checks/pkg/sudorules"
 	"linumerator/checks/pkg/sudotoken"
 	"linumerator/checks/pkg/suidbins"
 	"linumerator/checks/pkg/suidscope"
+	"linumerator/checks/pkg/sysconfig"
 	"linumerator/checks/pkg/systemctlservices"
+	"linumerator/checks/pkg/writableconfigs"
 )
 
 // Entry is one check in the registry.
@@ -131,13 +138,6 @@ var registry = []Entry{
 		Doc:  "T-13-nfs-root-squash.md",
 		Run:  nfsexports.Check,
 	},
-	// --- host hardening ---------------------------------------------------
-	{
-		ID:   "T-14",
-		Name: "ASLR status",
-		Doc:  "T-14-aslr-status.md",
-		Run:  aslr.Check,
-	},
 	// --- privileged group membership --------------------------------------
 	{
 		ID: "T-15", Ref: "TA0004",
@@ -164,5 +164,25 @@ var registry = []Entry{
 		Name: "Exposed credentials in shell history, SSH keys, and config stores",
 		Doc:  "T-18-exposed-credentials.md",
 		Run:  credexposure.Check,
+	},
+	// --- writable privileged files ----------------------------------------
+	{
+		ID: "T-20", Ref: "T1556.003",
+		Name: "Writable critical root configuration (sudoers, PAM, polkit, udev, hooks, GRUB)",
+		Doc:  "T-20-writable-critical-configs.md",
+		Run:  writableconfigs.Check,
+	},
+	// --- system security configuration ----------------------------------
+	{
+		ID:   "T-21",
+		Name: "System security configuration (kernel sysctls, ASLR, SELinux/AppArmor, login.defs)",
+		Doc:  "T-21-system-security-configuration.md",
+		Run:  sysconfig.Check,
+	},
+	{
+		ID: "T-23", Ref: "T1021.004",
+		Name: "SSH daemon configuration and writable sshd config files",
+		Doc:  "T-23-sshd-configuration.md",
+		Run:  sshdconfig.Check,
 	},
 }

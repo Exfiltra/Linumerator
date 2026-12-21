@@ -25,7 +25,7 @@ func scanSudo(t probe.Target) (bool, string) {
 			" (it needs a password, or sudo is unavailable); run as root, or run 'sudo -l' by hand")
 	}
 
-	var findings []probe.Finding
+	findings := sudoersExposureFindings(t)
 	for i, rule := range policy.Rules {
 		for _, victim := range victims(rule) {
 			for _, cmnd := range rule.Cmnds {
@@ -61,8 +61,17 @@ func scanSudo(t probe.Target) (bool, string) {
 			}
 		}
 	}
+	if len(findings) == 0 && policy.Partial {
+		return probe.Unavailable(partialMsg)
+	}
 	return probe.Verdict(t.Report(dedupeAndSort(findings)))
 }
+
+// partialMsg explains an "error" verdict when only readable drop-ins were
+// analysed: the rules in the unreadable files are unknown, so "false" would
+// overstate the result.
+const partialMsg = "/etc/sudoers is not readable and 'sudo -n -l' gave nothing; only readable /etc/sudoers.d files" +
+	" were analysed, so rules in the unreadable files are unknown; run as root, or run 'sudo -l' by hand"
 
 func scanPreload(t probe.Target) (bool, string) {
 	policy := Parse(t)
@@ -101,6 +110,9 @@ func scanPreload(t probe.Target) (bool, string) {
 		}
 	}
 	if len(findings) == 0 {
+		if policy.Partial {
+			return probe.Unavailable(partialMsg)
+		}
 		return false, "Not exploitable"
 	}
 	return probe.Verdict(t.Report(dedupeAndSort(findings)))
@@ -590,11 +602,70 @@ func firstWord(s string) string {
 	return strings.TrimSpace(s)
 }
 
+func sudoersExposureFindings(t probe.Target) []probe.Finding {
+	paths := []string{mainFile}
+	for _, entry := range t.Entries(dropInDir) {
+		if entry.IsDir() || ignored(entry.Name()) {
+			continue
+		}
+		paths = append(paths, dropInDir+"/"+entry.Name())
+	}
+
+	var findings []probe.Finding
+	for _, filePath := range paths {
+		perm, ok, _ := t.StatFile(filePath)
+		if !ok {
+			continue
+		}
+		actor, exposed := sudoersReader(t, perm)
+		if !exposed {
+			continue
+		}
+		raw, err := t.Read(filePath)
+		if err != nil || !hasActiveSudoersContent(raw) {
+			continue
+		}
+		findings = append(findings, probe.Finding{
+			Path:     filePath,
+			Evidence: "is readable by " + actor + " (" + perm.ModeString() + " " + perm.OwnerString() + "), exposing sudoers policy",
+			Actor:    actor,
+			Gains:    "sudoers policy contents (allowed commands, run-as accounts and NOPASSWD rules)",
+			Effect:   "read sudoers policy rules directly without authenticating to sudo",
+			Command:  "cat " + filePath + "   # confirm exposure (fix: chmod 0440 " + filePath + " && chown root:root " + filePath + ")",
+			Sev:      probe.SevLow,
+		})
+	}
+	return findings
+}
+
+func sudoersReader(t probe.Target, perm probe.Permission) (string, bool) {
+	var a probe.Audience
+	if perm.Mode&0o004 != 0 {
+		a.World = true
+	} else if perm.Mode&0o040 != 0 && perm.GID != 0 && perm.Group != "root" {
+		// Same rule as T-09: report group exposure only when membership is
+		// confirmed to include a non-root account (unknown membership is not a finding).
+		if confers, known := t.GroupConfersAccess(perm.Group, "root"); known && confers {
+			a.Group = perm.GroupNameOrDefault()
+		}
+	}
+	if !a.World && a.Group == "" && perm.UID != 0 && perm.Owner != "" && perm.Owner != "root" {
+		a.Owner = perm.Owner
+	}
+	// Reading needs search permission on every directory on the way: a 0644
+	// drop-in inside RHEL's 0750 root:root /etc/sudoers.d is not readable by users.
+	r, ok := t.Reach(perm.Path, a, "root")
+	if !ok {
+		return "", false
+	}
+	return r.Scope, true
+}
+
 func dedupeAndSort(findings []probe.Finding) []probe.Finding {
 	seen := map[string]bool{}
 	var out []probe.Finding
 	for _, f := range findings {
-		key := f.Actor + "\x00" + f.Gains + "\x00" + f.Evidence
+		key := f.Path + "\x00" + f.Actor + "\x00" + f.Gains + "\x00" + f.Evidence
 		if seen[key] {
 			continue
 		}
@@ -604,6 +675,9 @@ func dedupeAndSort(findings []probe.Finding) []probe.Finding {
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Gains != out[j].Gains {
 			return out[i].Gains < out[j].Gains
+		}
+		if out[i].Path != out[j].Path {
+			return out[i].Path < out[j].Path
 		}
 		return out[i].Evidence < out[j].Evidence
 	})

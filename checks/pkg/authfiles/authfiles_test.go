@@ -22,7 +22,15 @@ func newEnv(t *testing.T) *probetest.Env {
 }
 
 func TestCleanHostPasses(t *testing.T) {
-	exploitable, reason := scan(newEnv(t).Target())
+	// Include stock backup files (0644 passwd-/group-, 0600 shadow-/gshadow-) to
+	// verify zero false positives on a standard Debian/Ubuntu layout.
+	env := newEnv(t).
+		Write("/etc/passwd-", 0o644, "root:x:0:0::/root:/bin/bash\n").
+		Write("/etc/group-", 0o644, "root:x:0:\nshadow:x:42:\n").
+		Write("/etc/shadow-", 0o600, "root:!:19000:0:99999:7:::\n").
+		Write("/etc/gshadow-", 0o600, "root:!::\n")
+
+	exploitable, reason := scan(env.Target())
 	if exploitable {
 		t.Fatalf("clean host reported exploitable: %s", reason)
 	}
@@ -60,6 +68,11 @@ func TestGroupWritableShadow(t *testing.T) {
 	if !strings.Contains(reason, "group shadow") || !strings.Contains(reason, "known password hash") {
 		t.Errorf("unexpected reason: %s", reason)
 	}
+	// /etc/gshadow is 0640 root:shadow with svc in shadow; T-09 must not double-report
+	// group-read on the shadow group (which T-15 owns).
+	if strings.Contains(reason, "/etc/gshadow") {
+		t.Errorf("/etc/gshadow 0640 root:shadow should not be flagged by T-09: %s", reason)
+	}
 }
 
 func TestWorldReadableShadow(t *testing.T) {
@@ -96,12 +109,200 @@ func TestMissingFilesAreIgnored(t *testing.T) {
 
 func TestDocumentedDatabaseList(t *testing.T) {
 	// Guards against an edit that adds a file the document does not describe.
-	if len(databases) != 4 {
-		t.Fatalf("databases has %d entries; update T-09-writable-account-databases.md", len(databases))
+	if len(databases) != 4 || len(hashBackups) != 6 {
+		t.Fatalf("databases has %d entries, hashBackups %d; update T-09-writable-account-databases.md", len(databases), len(hashBackups))
 	}
 	for _, db := range databases {
-		if !strings.HasPrefix(db.path, "/etc/") || db.effect == "" {
+		if !strings.HasPrefix(db.path, "/etc/") || db.effect == "" || db.writeCmd == "" {
 			t.Errorf("bad database entry %+v", db)
+		}
+	}
+}
+
+// --- backup & legacy account database files ---
+
+func TestWorldReadableShadowBackupsReported(t *testing.T) {
+	for _, path := range []string{
+		"/etc/shadow-",
+		"/etc/shadow~",
+		"/etc/shadow.bak",
+		"/etc/gshadow-",
+		"/etc/gshadow~",
+		"/etc/master.passwd",
+	} {
+		env := newEnv(t).Write(path, 0o644, "root:$6$salt$hash:19000:0:99999:7:::\n")
+		ex, reason := scan(env.Target())
+		if !ex || !strings.Contains(reason, path) || !strings.Contains(reason, "offline cracking") {
+			t.Errorf("world-readable %s missed: ex=%v reason=%s", path, ex, reason)
+		}
+	}
+}
+
+func TestWritableBackupsNotReportedAsWritable(t *testing.T) {
+	// Linux never reads the backup copies during login, su or sudo, so write
+	// access to one is not an escalation. passwd- and group- hold no hashes, so a
+	// 0666 copy is silent; a 0666 shadow- is still reported, but only for READ
+	// (it leaks hashes), never as a CRITICAL write path.
+	for _, path := range []string{"/etc/passwd-", "/etc/group-"} {
+		env := newEnv(t).Write(path, 0o666, "root:x:0:0::/root:/bin/bash\n")
+		if ex, reason := scan(env.Target()); ex {
+			t.Errorf("writable %s must not be reported: %s", path, reason)
+		}
+	}
+	env := newEnv(t).Write("/etc/shadow-", 0o666, "root:$6$salt$hash:19000:0:99999:7:::\n")
+	ex, reason := scan(env.Target())
+	if !ex || !strings.Contains(reason, "offline cracking") || strings.Contains(reason, "is writable") {
+		t.Errorf("0666 /etc/shadow- must be reported as readable only: ex=%v reason=%s", ex, reason)
+	}
+}
+
+// --- group-readable hash stores ---
+
+func TestGroupReadableShadowNonShadowGroupReported(t *testing.T) {
+	env := newEnv(t).
+		Write("/etc/passwd", 0o644, "root:x:0:0::/root:/bin/bash\nalice:x:1001:1001::/home/alice:/bin/bash\n").
+		Write("/etc/group", 0o644, "root:x:0:\nshadow:x:42:\ndevs:x:1500:alice\n").
+		WriteOwned("/etc/shadow", 0o640, 0, 1500, "root:$6$salt$hash:19000:0:99999:7:::\n")
+
+	ex, reason := scan(env.Target())
+	if !ex {
+		t.Fatal("0640 root:devs /etc/shadow (devs has alice) must be reported")
+	}
+	for _, want := range []string{"/etc/shadow", "members of group devs", "0640 root:devs", "severity: HIGH"} {
+		if !strings.Contains(reason, want) {
+			t.Errorf("reason missing %q:\n%s", want, reason)
+		}
+	}
+}
+
+func TestGroupReadableShadowEmptyOrAdminGroupNotReported(t *testing.T) {
+	env := newEnv(t).
+		Write("/etc/passwd", 0o644, "root:x:0:0::/root:/bin/bash\nalice:x:1001:1001::/home/alice:/bin/bash\n").
+		Write("/etc/group", 0o644, "root:x:0:\nshadow:x:42:\nsudo:x:27:alice\ndevs:x:1500:\n").
+		WriteOwned("/etc/shadow", 0o640, 0, 27, "root:!:19000:0:99999:7:::\n").
+		WriteOwned("/etc/shadow-", 0o640, 0, 1500, "root:!:19000:0:99999:7:::\n")
+
+	if ex, reason := scan(env.Target()); ex {
+		t.Fatalf("admin group or empty group read on shadow must not be reported: %s", reason)
+	}
+}
+
+// --- /etc/passwd and /etc/group content checks ---
+
+func TestNonRootUID0AccountReported(t *testing.T) {
+	env := newEnv(t).
+		Write("/etc/passwd", 0o644, "root:x:0:0::/root:/bin/bash\nr00t:x:0:0::/root:/bin/bash\n")
+
+	ex, reason := scan(env.Target())
+	if !ex {
+		t.Fatal("extra UID 0 account r00t must be reported")
+	}
+	for _, want := range []string{"/etc/passwd", "r00t", "UID 0", "severity: HIGH"} {
+		if !strings.Contains(reason, want) {
+			t.Errorf("reason missing %q:\n%s", want, reason)
+		}
+	}
+}
+
+func TestLockedNologinUID0AccountRatedMedium(t *testing.T) {
+	env := newEnv(t).
+		Write("/etc/passwd", 0o644, "root:x:0:0::/root:/bin/bash\ntoor:*:0:0::/root:/usr/sbin/nologin\n")
+
+	ex, reason := scan(env.Target())
+	if !ex || !strings.Contains(reason, "toor") || !strings.Contains(reason, "severity: MEDIUM") {
+		t.Fatalf("locked/nologin extra UID 0 account should be MEDIUM: ex=%v reason=%s", ex, reason)
+	}
+}
+
+func TestEmptyPasswordFieldInPasswdReported(t *testing.T) {
+	env := newEnv(t).
+		Write("/etc/passwd", 0o644,
+			"root:x:0:0::/root:/bin/bash\n"+
+				"alice::1001:1001::/home/alice:/bin/bash\n"+
+				"daemon::1:1::/usr/sbin:/usr/sbin/nologin\n")
+
+	ex, reason := scan(env.Target())
+	if !ex {
+		t.Fatal("empty password field in /etc/passwd must be reported")
+	}
+	for _, want := range []string{"account 'alice' has an empty password field", "severity: HIGH", "account 'daemon' has an empty password field", "severity: LOW"} {
+		if !strings.Contains(reason, want) {
+			t.Errorf("reason missing %q:\n%s", want, reason)
+		}
+	}
+}
+
+func TestEmptyRootPasswordFieldInPasswdRatedCritical(t *testing.T) {
+	env := newEnv(t).
+		Write("/etc/passwd", 0o644, "root::0:0::/root:/bin/bash\n")
+
+	ex, reason := scan(env.Target())
+	if !ex || !strings.Contains(reason, "severity: CRITICAL") {
+		t.Fatalf("empty root password in /etc/passwd must be CRITICAL: ex=%v reason=%s", ex, reason)
+	}
+}
+
+func TestPasswordHashInPasswdReportedAndPlaceholdersIgnored(t *testing.T) {
+	// Safe placeholders (x, *, !, !!, *NP*, !locked) must NOT fire; real crypt hash must fire.
+	env := newEnv(t).
+		Write("/etc/passwd", 0o644,
+			"root:x:0:0::/root:/bin/bash\n"+
+				"locked1:*:1001:1001::/home/l1:/bin/bash\n"+
+				"locked2:!:1002:1002::/home/l2:/bin/bash\n"+
+				"locked3:!!:1003:1003::/home/l3:/bin/bash\n"+
+				"nisuser:*NP*:1004:1004::/home/nis:/bin/bash\n"+
+				"lockedhash:!$6$salt$hash:1005:1005::/home/lh:/bin/bash\n"+
+				"legacy:$6$rounds=5000$saltsalt$hashvalue:1006:1006::/home/legacy:/bin/bash\n")
+
+	ex, reason := scan(env.Target())
+	if !ex {
+		t.Fatal("password hash stored directly in /etc/passwd must be reported")
+	}
+	for _, want := range []string{"'legacy'", "pwconv", "severity: MEDIUM"} {
+		if !strings.Contains(reason, want) {
+			t.Errorf("reason missing %q:\n%s", want, reason)
+		}
+	}
+	for _, clean := range []string{"locked1", "locked2", "locked3", "nisuser", "lockedhash"} {
+		if strings.Contains(reason, clean) {
+			t.Errorf("placeholder account %q falsely flagged:\n%s", clean, reason)
+		}
+	}
+}
+
+func TestRootHashInPasswdRatedHigh(t *testing.T) {
+	env := newEnv(t).
+		Write("/etc/passwd", 0o644, "root:$6$saltsalt$hashvalue:0:0::/root:/bin/bash\n")
+
+	ex, reason := scan(env.Target())
+	if !ex || !strings.Contains(reason, "severity: HIGH") || !strings.Contains(reason, "root (after cracking hash offline)") {
+		t.Fatalf("root hash in /etc/passwd must be HIGH: ex=%v reason=%s", ex, reason)
+	}
+}
+
+func TestGroupPasswordHashInEtcGroupReported(t *testing.T) {
+	// Empty, x, !, !!, * in /etc/group field 2 are normal/locked and must be ignored.
+	env := newEnv(t).
+		Write("/etc/group", 0o644,
+			"root:x:0:\n"+
+				"shadow:!:42:\n"+
+				"empty::100:\n"+
+				"star:*:101:\n"+
+				"devs:$6$saltsalt$grouphash:1500:\n"+
+				"sudo:$6$saltsalt$sudohash:27:\n")
+
+	ex, reason := scan(env.Target())
+	if !ex {
+		t.Fatal("password hash in /etc/group must be reported")
+	}
+	for _, want := range []string{"group 'devs'", "severity: MEDIUM", "group 'sudo'", "severity: HIGH", "grpconv", "newgrp"} {
+		if !strings.Contains(reason, want) {
+			t.Errorf("reason missing %q:\n%s", want, reason)
+		}
+	}
+	for _, clean := range []string{"'root'", "'shadow'", "'empty'", "'star'"} {
+		if strings.Contains(reason, clean) {
+			t.Errorf("safe group %s falsely flagged:\n%s", clean, reason)
 		}
 	}
 }

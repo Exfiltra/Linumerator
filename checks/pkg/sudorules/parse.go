@@ -49,6 +49,7 @@ type Policy struct {
 	NoExecScopes  map[string]bool // per-"Defaults:scope" effective noexec/intercept, keyed like PreloadScopes; overrides GlobalNoExec for that invoker
 	NoExecCmds    map[string]bool // per-"Defaults!cmd" effective noexec/intercept, keyed by the command spec it scopes
 	Readable      bool            // the policy could be determined (file read, or sudo -l)
+	Partial       bool            // only readable drop-ins were parsed: /etc/sudoers was unreadable and sudo -n -l gave nothing
 	ViaSudoL      bool            // determined from "sudo -l", not the files (current user only)
 	Source        string          // where the rules came from, for the finding path
 }
@@ -60,28 +61,57 @@ var sudoTags = map[string]bool{
 	"MAIL": true, "NOMAIL": true, "INTERCEPT": true, "NOINTERCEPT": true,
 }
 
+// sudoersHonoured reports whether sudo would load a sudoers file in its current
+// state (owned by uid 0, not world-writable, group-writable only by group root).
+// A missing file returns true so the normal read path handles its absence.
+func sudoersHonoured(t probe.Target, p string) bool {
+	perm, ok, _ := t.StatFile(p)
+	if !ok {
+		return true
+	}
+	return probe.TrustSudo.Honours(perm)
+}
+
 // Parse reads /etc/sudoers and the valid files in /etc/sudoers.d and returns the
-// policy. Files whose names sudo ignores (a dot or a trailing ~) are skipped, so
-// their contents never produce a false finding.
+// policy. Files whose names sudo ignores (a dot or a trailing ~) are skipped, and
+// so are files sudo refuses for bad ownership or mode, so their contents never
+// produce a false finding.
 func Parse(t probe.Target) Policy {
 	var policy Policy
 	var content strings.Builder
 
-	if main, err := t.Read(mainFile); err == nil {
-		policy.Readable = true
-		content.WriteString(main)
-		content.WriteString("\n")
+	mainReadable := false
+	// Only read a sudoers source sudo itself would honour. sudo refuses a file that
+	// is world-writable, not owned by root, or group-writable by a non-root group,
+	// and ignores its rules entirely (a world-writable /etc/sudoers disables sudo
+	// outright). Parsing such a file would report NOPASSWD rules that never take
+	// effect. A skipped main file leaves mainReadable false, so the sudo -l fallback
+	// runs and the outcome is "error" rather than a fabricated policy.
+	if sudoersHonoured(t, mainFile) {
+		if main, err := t.Read(mainFile); err == nil {
+			mainReadable = true
+			content.WriteString(main)
+			content.WriteString("\n")
+		}
 	}
+	dropInActive := false
 	for _, entry := range t.Entries(dropInDir) {
 		if entry.IsDir() || ignored(entry.Name()) {
 			continue
 		}
-		if frag, err := t.Read(dropInDir + "/" + entry.Name()); err == nil {
-			policy.Readable = true
+		fragPath := dropInDir + "/" + entry.Name()
+		if !sudoersHonoured(t, fragPath) {
+			continue // sudo ignores this drop-in, so its rules are not live
+		}
+		if frag, err := t.Read(fragPath); err == nil {
+			if hasActiveSudoersContent(frag) {
+				dropInActive = true
+			}
 			content.WriteString(frag)
 			content.WriteString("\n")
 		}
 	}
+	policy.Readable = mainReadable
 
 	// If no sudoers file could be read (the usual case for an unprivileged user,
 	// since /etc/sudoers is 0440 root:root), fall back to "sudo -n -l". sudo runs
@@ -95,7 +125,12 @@ func Parse(t probe.Target) Policy {
 	// parseSudoL yields ok=false and the check reports Unavailable. There is no
 	// partial result. What a foothold genuinely cannot see this way is OTHER users'
 	// rules - those need the sudoers file, i.e. root. (Verified on sudo 1.9.17p2.)
-	if !policy.Readable {
+	//
+	// The fallback runs whenever /etc/sudoers itself is unreadable, even if some
+	// drop-ins could be read: a world-readable /etc/sudoers.d/* fragment is only
+	// part of the policy, and treating it as the whole policy hid the user's own
+	// rules in the unreadable files (VM-verified on Ubuntu 16.04, 2026-12-21).
+	if !mainReadable {
 		if out, err := t.Command("sudo", "-n", "-l"); err == nil {
 			if rules, preload, setenv, noExec, ok := parseSudoL(out); ok {
 				policy.Readable = true
@@ -105,9 +140,16 @@ func Parse(t probe.Target) Policy {
 				policy.PreloadKept = preload
 				policy.SetenvKept = setenv
 				policy.GlobalNoExec = noExec
+				return policy
 			}
 		}
-		return policy
+		if !dropInActive {
+			return policy
+		}
+		// Neither the main file nor sudo -l: analyse the readable drop-ins, but
+		// mark the result partial so a clean outcome is reported as "error".
+		policy.Readable = true
+		policy.Partial = true
 	}
 
 	policy.Source = mainFile
@@ -304,6 +346,19 @@ func parseSudoLRule(line, user string) []Rule {
 // ignored is sudo's rule for /etc/sudoers.d file names.
 func ignored(name string) bool {
 	return strings.HasSuffix(name, "~") || strings.Contains(name, ".")
+}
+
+// hasActiveSudoersContent reports whether a sudoers file contains at least one
+// non-empty, non-comment line. Comments-only files such as /etc/sudoers.d/README
+// expose no sudoers policy even when readable by non-root users.
+func hasActiveSudoersContent(content string) bool {
+	for _, raw := range strings.Split(content, "\n") {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed != "" && !strings.HasPrefix(trimmed, "#") {
+			return true
+		}
+	}
+	return false
 }
 
 // logicalLines strips comments and blank lines and joins backslash continuations.

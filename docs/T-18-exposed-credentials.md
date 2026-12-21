@@ -10,7 +10,7 @@ ATT&CK: T1552 (Unsecured Credentials: `.001` Credentials In Files, `.003` Bash H
 
 ## What it looks for
 Home directories come from `/etc/passwd`, plus `/root` and every directory under
-`/home` (`discoverHomes`). Four surfaces are scanned, in this order:
+`/home` (`discoverHomes`). Five surfaces are scanned, in this order:
 
 1. **Shell and REPL histories** (`history.go`): `.bash_history`, `.zsh_history`,
    `.ash_history`, `.sh_history`, `.ksh_history`, `.mysql_history`, `.psql_history`,
@@ -41,10 +41,24 @@ Home directories come from `/etc/passwd`, plus `/root` and every directory under
    files and `.service.d/*.conf` drop-ins; `.env` files (not `.env.example` and similar
    templates), `.git/config` URLs with embedded credentials, and `terraform.tfstate`
    under `/opt`, `/srv`, `/var/www` (three levels).
+5. **Process command lines** (`proccmdline.go`): every `/proc/<pid>/cmdline` is read and
+   matched against the same patterns as the histories (`findHistorySecrets`). The kernel
+   exposes `cmdline` as a world-readable `0444` file, so with the default `/proc` mount
+   any local user can read every process's arguments (`ps`, `cat /proc/<pid>/cmdline`). A
+   password passed as an argv token — `mysql -pSecret`, `curl -u user:pass`, an app
+   started with a `--token` argument — is therefore visible across accounts for the whole
+   life of the process. Exposure is decided by the same `readersOtherThan` used for files:
+   it walks `/`, `/proc` and `/proc/<pid>`, so when `/proc` is mounted with `hidepid` the
+   kernel drops the world-search bit on `/proc/<pid>`, no other user can reach the file,
+   and nothing is reported. Findings from processes sharing one secret are deduplicated,
+   and output is capped at 25 process findings. This replaces the former T-22 (now folded into T-21) "`/proc`
+   without `hidepid`" posture note (removed in CHANGE-16) with evidence of a real secret.
 
 **Readability** (`readersOtherThan`): a file counts as exposed when it is
 world-readable, or group-readable by a group other than `root` or the owner's, **and**
-that audience can traverse every ancestor directory (`canTraverseAncestors`). A
+that audience can search every directory on the way to it (`probe.Reach`, shared with
+all checks since CHANGE-10; symlinks are followed as the kernel resolves them, and a
+directory's owner always counts as able to search it). A
 group-readable file whose group has no non-root member, or is an admin group, is not
 exposed (`t.GroupConfersAccess`); a group missing from `/etc/group` is kept.
 
@@ -62,6 +76,7 @@ exposed (`t.GroupConfersAccess`); a group missing from `/etc/group` is kept.
 | `PermitEmptyPasswords yes` | MEDIUM (configuration weakness, not a confirmed login) |
 | Credential store readable by others | HIGH; CRITICAL if it belongs to root |
 | `/etc/fstab` password, `debian.cnf`, systemd `Environment=`, `.env`, `.git/config`, tfstate | HIGH |
+| Secret on another account's process command line | HIGH; CRITICAL if the process owner is root |
 
 ## Not reported
 - Files readable only by their owner (keys, stores, configs) — histories are the only
@@ -74,6 +89,10 @@ exposed (`t.GroupConfersAccess`); a group missing from `/etc/group` is kept.
   `mysql -p`, `*_FILE`/`*_PATH`-style variable names, `.env.example`-style templates.
 - `PermitEmptyPasswords yes` that sshd never reads (a drop-in with no `Include`), or
   that comes after an earlier `PermitEmptyPasswords no`.
+- A process command line with no credential pattern, or whose `/proc/<pid>` the kernel
+  hides from other users (`hidepid=1`/`2`). A secret on **your own** quiet process is not
+  reported unless another account can reach the `cmdline` file.
+
 
 ## Expected output
 Example secrets below are fake.
@@ -125,6 +144,20 @@ setting overrides it.
 If the setting is in a drop-in pulled in by `Include`, the path is that drop-in (e.g.
 `/etc/ssh/sshd_config.d/50-local.conf`).
 
+### Positive — secret on a process command line
+Assumed: a root process is running `mysql -pR00tLabSecret -hdbhost` and `/proc` is mounted
+without `hidepid`. VM-verified on Ubuntu 16.04 and CentOS Stream 10 (2026-12-22): an
+unprivileged `nobody` scan saw the same root process.
+```
+[!] /proc/24112/cmdline exposes MySQL CLI inline password (mysql ... -pR00tLabSecret) on the command line of sleep (PID 24112, owner root), readable by any user on the system
+      severity: CRITICAL
+      effect: read another account's process arguments with ps or /proc and harvest the cleartext credential
+      who:    any user on the system -> root
+      abuse:  tr '\0' ' ' < /proc/24112/cmdline   # secret is visible to any local user while the process runs; pass credentials via a file, environment or stdin, not an argv token, and rotate it
+```
+A non-root process owner lowers this to HIGH. With `hidepid=1`/`2` the finding does not
+appear, because no other user can read the file.
+
 ### Clean
 ```
 [+] T-18 - Exposed credentials in shell history, SSH keys, and config stores
@@ -169,7 +202,8 @@ systemctl cat <service>
   a `PermitEmptyPasswords no` placed **after** an `Include` in the same file is read
   before the included file's `yes`. `Match` blocks and `keyword=value` syntax are not
   handled.
-- An ancestor directory that cannot be stat'ed is assumed traversable.
+- A directory that cannot be stat'ed, or that carries a POSIX ACL, is treated as
+  "reachability unknown" and does not suppress the finding.
 - Homes come from local files only (no LDAP/SSSD).
 
 ## Tests
@@ -193,4 +227,10 @@ systemctl cat <service>
 | `TestSystemdInlineEnvironmentAndAppSecrets` | `Environment=` secret vs `PASSWORD_FILE`; `.env`; tfstate |
 | `TestHostKeyWithEmptyGroupIsNotFlagged` | `0640 root:ssh_keys` with empty group → clean |
 | `TestExposedHostKeyIsImpersonationNotRootLogin` | World-readable host key → impersonation finding, no root login |
+| `TestProcCmdlineSecretExposedIsReportedHigh` | A non-root process's `mysql -p…` argv → HIGH, cleartext secret and owner in the evidence |
+| `TestProcCmdlineRootOwnedIsCritical` | A root process's `curl -u user:pass` → CRITICAL gaining root |
+| `TestProcCmdlineHidePIDNotReported` | `/proc/<pid>` without world-search (hidepid) → nothing reported |
+| `TestProcCmdlineNoSecretIsClean` | An ordinary command line → nothing |
+| `TestProcCmdlineKernelThreadSkipped` | Empty `cmdline` (kernel thread) → skipped |
+| `TestProcCmdlineDuplicateSecretReportedOnce` | Two processes sharing a secret → one finding |
 | `TestHostKeyReadableByRealGroupMemberFires` | Host key readable by a group with a real member → reported |

@@ -51,6 +51,7 @@ func scan(t probe.Target) (bool, string) {
 	findings = append(findings, scanSSH(t, homes)...)
 	findings = append(findings, scanStores(t, homes)...)
 	findings = append(findings, scanAppConfigs(t)...)
+	findings = append(findings, scanProcCmdlines(t)...)
 
 	return probe.Verdict(t.Report(findings))
 }
@@ -128,73 +129,32 @@ func readBounded(t probe.Target, absolute string, limit int64) (string, probe.Pe
 }
 
 // readersOtherThan reports whether an audience other than owner (and root) can
-// traverse to and read perm. A 0644 file inside a 0700 home directory returns
-// ok=false because non-owners cannot traverse the parent directory.
+// reach and read perm. A 0644 file inside a 0700 home directory returns ok=false
+// because non-owners cannot search the parent directory (probe.Reach, verified
+// against the kernel on Ubuntu 16.04 and CentOS Stream 10).
 func readersOtherThan(t probe.Target, perm probe.Permission, owner string) (string, bool) {
 	if owner == "" {
 		owner = perm.Owner
 	}
-	worldFile := perm.Mode&0o004 != 0
-	groupFile := perm.Mode&0o040 != 0 && perm.Group != "root" && perm.Group != owner
-	if groupFile {
+	var a probe.Audience
+	a.World = perm.Mode&0o004 != 0
+	if perm.Mode&0o040 != 0 && perm.Group != "root" && perm.Group != owner {
 		// A group-readable file exposes nothing if the group has no member who is
 		// not already root (e.g. the empty ssh_keys group that owns RHEL host keys,
 		// or an admin group). A group absent from the local files may come from a
 		// directory service, so it is kept (known=false) rather than suppressed.
-		if confers, known := t.GroupConfersAccess(perm.Group, owner); known && !confers {
-			groupFile = false
+		if confers, known := t.GroupConfersAccess(perm.Group, owner); !known || confers {
+			a.Group = perm.GroupNameOrDefault()
 		}
 	}
-
-	if !worldFile && !groupFile {
+	if a.World {
+		a.Group = "" // "any user" already covers the group, as before
+	}
+	r, ok := t.Reach(perm.Path, a, owner)
+	if !ok {
 		return "", false
 	}
-
-	worldTraverse, groupTraverse := canTraverseAncestors(t, perm.Path, perm.Group, owner)
-	worldReads := worldFile && worldTraverse
-	groupReads := groupFile && groupTraverse
-
-	switch {
-	case worldReads:
-		return "any user on the system", true
-	case groupReads:
-		return "members of group " + perm.GroupNameOrDefault(), true
-	default:
-		return "", false
-	}
-}
-
-// canTraverseAncestors checks execute bits on every existing ancestor directory
-// of filePath, returning whether arbitrary local users (world) and/or members
-// of targetGroup can reach the file.
-func canTraverseAncestors(t probe.Target, filePath, targetGroup, owner string) (worldOK, groupOK bool) {
-	worldOK, groupOK = true, true
-
-	dir := path.Dir(path.Clean("/" + filePath))
-	for {
-		perm, err := t.Stat(dir)
-		if err == nil && perm.IsDir {
-			wExec := perm.Mode&0o001 != 0
-			gExec := wExec || (targetGroup != "" && perm.Group == targetGroup && perm.Mode&0o010 != 0)
-			// If a directory is owned by someone other than root and owner, that
-			// owner controls traversal too, but standard 0700 owner:owner blocks others.
-			if !wExec {
-				worldOK = false
-			}
-			if !gExec {
-				groupOK = false
-			}
-		}
-		if dir == "/" || dir == "." {
-			break
-		}
-		parent := path.Dir(dir)
-		if parent == dir {
-			break
-		}
-		dir = parent
-	}
-	return worldOK, groupOK
+	return r.Scope, true
 }
 
 // isPlaceholder rejects empty values, variable references, systemd specifiers,

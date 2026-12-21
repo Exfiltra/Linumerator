@@ -128,11 +128,22 @@ func TestNonAdminGroupIdentityReported(t *testing.T) {
 	}
 }
 
-func TestWritableDoasConfIsCritical(t *testing.T) {
-	env := probetest.New(t).Write("/etc/doas.conf", 0o666, "# empty\n")
-	ex, reason := scan(env.Target())
-	if !ex || !strings.Contains(reason, "severity: CRITICAL") {
-		t.Fatalf("world-writable doas.conf should be CRITICAL: %v %q", ex, reason)
+func TestWorldWritableDoasConfNotReported(t *testing.T) {
+	// doas refuses a group- or world-writable or non-root-owned doas.conf and
+	// ignores it entirely (no gid-0 exemption; VM-verified on Kali). So a writable
+	// doas.conf is not a root path, and a dangerous rule inside one doas would not
+	// load must not be reported either. Both would be false positives.
+	env := probetest.New(t).Write("/etc/doas.conf", 0o666, "permit nopass :staff as root\n")
+	if ex, reason := scan(env.Target()); ex {
+		t.Fatalf("world-writable doas.conf should be suppressed (doas ignores it): %v %q", ex, reason)
+	}
+}
+
+func TestNonRootOwnedDoasConfNotReported(t *testing.T) {
+	// A doas.conf not owned by root is rejected by doas ("not owned by root").
+	env := probetest.New(t).WriteOwned("/etc/doas.conf", 0o644, 1000, 1000, "permit nopass :staff as root\n")
+	if ex, reason := scan(env.Target()); ex {
+		t.Fatalf("non-root-owned doas.conf should be suppressed: %v %q", ex, reason)
 	}
 }
 

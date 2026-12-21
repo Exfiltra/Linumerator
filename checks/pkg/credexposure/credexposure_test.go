@@ -199,13 +199,28 @@ func TestKeyInside0700HomeNotReported(t *testing.T) {
 }
 
 func TestWritableAuthorizedKeysIsCriticalForRoot(t *testing.T) {
+	// /root and /root/.ssh are searchable (0711), so any user can reach the file.
 	env := probetest.New(t).
-		Mkdir("/root/.ssh", 0o700).
+		Mkdir("/root", 0o711).
+		Mkdir("/root/.ssh", 0o711).
 		Write("/root/.ssh/authorized_keys", 0o666, "ssh-ed25519 AAAAC3... admin\n")
 
 	ex, reason := scan(env.Target())
 	if !ex || !strings.Contains(reason, "severity: CRITICAL") || !strings.Contains(reason, "-> root") {
 		t.Fatalf("world-writable root authorized_keys must be CRITICAL: %v %s", ex, reason)
+	}
+}
+
+func TestWritableAuthorizedKeysInPrivateDirNotReported(t *testing.T) {
+	// A 0666 file inside a 0700 root directory cannot be opened by anyone else
+	// (kernel-verified on Ubuntu 16.04 and CentOS Stream 10).
+	env := probetest.New(t).
+		Mkdir("/root", 0o700).
+		Mkdir("/root/.ssh", 0o700).
+		Write("/root/.ssh/authorized_keys", 0o666, "ssh-ed25519 AAAAC3... admin\n")
+
+	if ex, reason := scan(env.Target()); ex {
+		t.Fatalf("0666 authorized_keys behind 0700 /root is unreachable and must stay clean: %s", reason)
 	}
 }
 

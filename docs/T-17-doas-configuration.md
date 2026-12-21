@@ -14,10 +14,12 @@ to run commands as another account. This is the doas counterpart of the sudo che
 
 For each config path:
 
-1. **Writable config.** `StatFile` the path; if it is a regular file that someone other
-   than root can write (`t.Writable`, mount- and membership-aware), emit a finding with a
-   `shell` capability that appends a nopass rule and runs a shell.
-2. **Permit rules.** Read the file and `parseRules`. For each rule that is not a `deny`
+1. **Config trust.** `StatFile` the path. doas refuses a `doas.conf` that is not owned
+   by root or is group- or world-writable and ignores it entirely — no gid-0 exemption,
+   stricter than sudo (VM-verified on Kali, opendoas). When the file is in such a state
+   it is skipped: a writable `doas.conf` is not a root path (the attacker's write is one
+   doas would reject), and rules in an untrusted file are not live. (`probe.TrustRootOnly`.)
+2. **Permit rules.** Read a trusted file and `parseRules`. For each rule that is not a `deny`
    and is not cancelled by a later matching deny (`deniedLaterDoas`, last-match-wins),
    build a finding with `ruleFinding`.
 
@@ -45,7 +47,6 @@ with nothing after it pins the empty argument list).
 
 Set per finding:
 
-- **Writable `doas.conf`**: a `shell` capability, victim root -> computed **CRITICAL**.
 - **`permit nopass ...`**: the capabilities are attached, and severity is computed from
   them and the victim — a shell as root is **CRITICAL**, a shell as another user is
   **HIGH**, a command-restricted break-out follows the same capability-class rule.
@@ -64,6 +65,9 @@ Set per finding:
   a GTFOBins program pinned to fixed arguments (`CommandCaps` returns nil).
 - **Malformed lines** — fewer than two fields, or a first field that is neither `permit`
   nor `deny`, or no identity (`parseRules`).
+- **A writable or non-root-owned `doas.conf`, and every rule in it** — doas refuses a
+  group-/world-writable or non-root-owned config and runs none of it, so it is not a
+  root path and its rules are not live (`probe.TrustRootOnly`; VM-verified on Kali).
 
 ## Expected output
 
@@ -120,19 +124,10 @@ Variants:
 - `keepenv`: the effect gains `; keepenv preserves the environment, so LD_PRELOAD can also
   give code execution`.
 
-Writable config. Assumed state: `/etc/doas.conf` is mode `0666`, owned `root:root`,
-content `# empty`:
-
-```
-
-[+] T-17 - Permissive or writable doas configuration
-[!] /etc/doas.conf is writable by any user on the system (0666 root:root)
-      severity: CRITICAL
-      effect: append a 'permit nopass' rule, then run any command as root
-      who:    any user on the system -> root
-      gains:  spawn a shell (as root)
-        spawn a shell:  echo "permit nopass $(id -un) as root" >> /etc/doas.conf; doas /bin/sh
-```
+Writable or non-root-owned config is **not** reported: doas refuses a group-/world-writable
+or non-root-owned `doas.conf` and ignores it entirely (VM-verified on Kali), so a mode
+`0666 root:root`, a non-root-owned, or a `0664 root:root` config is skipped — both the
+file itself and every rule in it — and T-17 stays clean for it.
 
 ### Clean
 

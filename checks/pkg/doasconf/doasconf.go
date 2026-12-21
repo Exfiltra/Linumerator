@@ -31,14 +31,15 @@ func scan(t probe.Target) (bool, string) {
 
 	var findings []probe.Finding
 	for _, path := range confPaths {
-		// A writable doas.conf is game over by itself: add your own nopass rule.
+		// doas refuses a doas.conf that is not owned by root or is group- or
+		// world-writable ("is writable by group or other" / "not owned by root")
+		// and ignores it entirely - no gid-0 exemption, stricter than sudo
+		// (VM-verified on Kali, opendoas). So a writable doas.conf is not a root
+		// path, and rules in an untrusted file are not live: both would be false
+		// positives. Skip the file when doas would not honour it.
 		if perm, ok, _ := t.StatFile(path); ok {
-			if f, w := t.Writable(perm, "append a 'permit nopass' rule, then run any command as root"); w {
-				f.Capabilities = []probe.Capability{{
-					Kind:    "shell",
-					Command: "echo \"permit nopass $(id -un) as root\" >> " + path + "; doas /bin/sh",
-				}}
-				findings = append(findings, f)
+			if !probe.TrustRootOnly.Honours(perm) {
+				continue
 			}
 		}
 

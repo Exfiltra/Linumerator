@@ -1,6 +1,7 @@
 # T-16 — Writable directories on the command search path
 
-ATT&CK: T1574.007. Package: `checks/pkg/pathdirs`.
+ATT&CK: T1574.007. Package: `checks/pkg/pathdirs`. Covers the fixed search-path
+directories and the PATH values defined in `/etc`.
 
 ## What it looks for
 
@@ -32,12 +33,46 @@ Every finding:
   `cp /tmp/payload <dir>/<name-root-runs>   # executed as root when a root process invokes <name-root-runs>`.
   The `<name-root-runs>` placeholder is literal text printed by the scanner.
 
+### PATH values defined in `/etc`
+
+After the fixed list, T-16 extracts every PATH value configured in these
+sources (`etcPathDefs`):
+
+| Source | What is parsed |
+|---|---|
+| `/etc/environment` | `PATH=` lines |
+| `/etc/profile`, `/etc/profile.d/*.sh`, `/etc/bash.bashrc`, `/etc/bashrc`, `/etc/zsh/zshenv`, `/etc/zshenv` | shell `PATH=`/`export PATH=` assignments, including inside `if`/`case`/`&&` clauses; function bodies, quoted strings and comments are ignored |
+| `/etc/login.defs` | `ENV_PATH`, `ENV_SUPATH` |
+| `/etc/sudoers`, `/etc/sudoers.d/*` (sudo's file-name rules) | `Defaults secure_path=` |
+| `/etc/crontab`, `/etc/cron.d/*` (T-07's file-name rules) | `PATH=` lines |
+| `/etc/systemd/system.conf`, `/etc/systemd/system.conf.d/*.conf` | `PATH=` inside `DefaultEnvironment=` |
+
+Shell expansions are handled conservatively: `${PATH:+$PATH:}` style defaults
+are unwrapped, and segments that start with `$`, `~` or a backtick (`$PATH`,
+`$HOME/bin`) are skipped rather than guessed.
+
+Each segment produces:
+
+| Segment | Finding (path = the defining file) |
+|---|---|
+| `.` | `defines PATH containing '.' (current working directory)` |
+| empty (`::`, leading or trailing `:`) | `defines PATH with an empty ':' entry (searches current working directory)` |
+| relative (`bin`, `tmp`) | `defines PATH containing relative entry "bin"` |
+| absolute directory that someone other than root can write | the fixed-list finding for that directory, with ` (on PATH in <file>)` appended |
+
+A directory already reported (from the fixed list or an earlier file) is
+reported once.
+
 Findings are sorted by path.
 
 ## Severity
 
 Computed, not explicit. The finding carries a `command` capability (exec class)
 and gains root, so it is always **CRITICAL**.
+
+The `.`/empty/relative findings carry the actor
+`any user who owns or can write a directory where root runs a command` and a
+`command` capability, so they are also **CRITICAL**.
 
 ## Not reported
 
@@ -53,8 +88,13 @@ All of these come from `Target.Writers` in `probe/probe.go`:
   LDAP/SSSD) is **kept** and reported.
 - **Owner `root`, or an owner whose name cannot be resolved.** An owner UID
   missing from `/etc/passwd` is not treated as a writer.
-- **Missing path, or a non-directory at a search-path name**
-  (`pathdirs.go:40`).
+- **Missing path, or a non-directory at a search-path name**.
+- **PATH segments that are shell expansions** (`$PATH`, `${X}/bin`, `~/bin`,
+  `` `cmd` ``) and absolute paths containing `$`.
+- **Files the consumer ignores:** sudoers drop-ins with `.` or `~` in the
+  name, cron.d names cron skips, `profile.d` files not ending in `.sh`,
+  `system.conf.d` files not ending in `.conf`, commented lines, non-`PATH`
+  variables (for example `MANPATH`).
 
 ## Expected output
 
@@ -98,6 +138,31 @@ Confirmed findings:
   T-16 run any command:  cp /tmp/payload /usr/local/bin/<name-root-runs>   # executed as root when a root process invokes <name-root-runs>
        see docs/T-16-writable-path-dirs.md
 ```
+
+### Positive: PATH defined in `/etc` (VM-verified)
+
+Captured on Ubuntu 16.04 (2026-12-21), scanning as root and as the non-admin
+seed user, with `/etc/cron.d/zz-linum-test` containing `PATH=.:/usr/bin:/bin`
+and `/etc/profile.d/zz-linum.sh` appending `/opt/linumtest/pathdir` (`0777`):
+
+```text
+[+] T-16 - Writable directories on the command search path
+[!] /etc/cron.d/zz-linum-test defines PATH containing '.' (current working directory)
+      severity: CRITICAL
+      effect: place a trojan binary in a working directory (such as /tmp) and have root execute it when invoking a command
+      who:    any user who owns or can write a directory where root runs a command -> root
+      gains:  run any command (as root)
+        run any command:  printf '#!/bin/sh\nid\n' > /tmp/<cmd> && chmod +x /tmp/<cmd>   # executed as root if root runs <cmd> while in /tmp (fix: remove '.' / relative entries from /etc/cron.d/zz-linum-test)
+[!] /opt/linumtest/pathdir is writable by any user on the system (0777 root:root) (on PATH in /etc/profile.d/zz-linum.sh)
+      severity: CRITICAL
+      effect: plant or replace a binary that a root cron job, service or admin shell then runs -> run any command as root
+      who:    any user on the system -> root
+      gains:  run any command (as root)
+        run any command:  cp /tmp/payload /opt/linumtest/pathdir/<name-root-runs>   # executed as root when a root process invokes <name-root-runs>
+```
+
+The same findings were produced on CentOS Stream 10. Stock Ubuntu 16.04 and
+CentOS Stream 10 `/etc` PATH definitions are clean.
 
 ### Other evidence forms
 
@@ -167,9 +232,12 @@ directory on root's `PATH`.
 
 ## Known limits
 
-- **Fixed directory list.** Root's real `$PATH`, the cron `PATH=`, systemd's
-  default `PATH`, `/etc/environment`, and `secure_path` in sudoers are not
-  read. A writable directory that appears only there is missed.
+- **Static parsing only.** PATH values are read from the configuration
+  files, not from running processes. A PATH built by a script outside the
+  listed sources, or by a variable expansion, is not evaluated.
+- **Audience of a PATH value is not resolved.** A `.` or writable directory in
+  a PATH used only by non-root logins (for example the `else` branch of
+  `/etc/profile`) is still reported as root-impacting.
 - **Parent directories are not checked.** For example, a writable `/usr` lets
   an attacker rename `/usr/bin`.
 - **Reachability is not checked.** The check does not confirm that any root
@@ -190,6 +258,12 @@ directory on root's `PATH`.
 - `TestGroupWritableByNonRootGroupReported`: `0775 root:devs` with member `svc` is reported naming `devs`.
 - `TestOwnedByNonRootReported`: `0755` owned by `svc` is reported naming `svc`.
 - `TestFileInsteadOfDirIgnored`: a regular `0777` file at `/usr/local/bin` is ignored.
+- `TestEtcPathSourcesTable`: 20 sub-cases over every `/etc` source; stock
+  Debian/RHEL content clean, `.`/empty/relative entries reported against the
+  defining file.
+- `TestEtcIgnoredFileNamesNotParsed`: sudoers `.bak`/`~`, non-`.sh` profile.d files ignored.
+- `TestWritableDirOnEtcPathReported`: `0777` directory on `secure_path` is CRITICAL with `(on PATH in /etc/sudoers)`.
+- `TestEtcPathDirAlreadyInSearchPathReportedOnce`: no duplicate for a fixed-list directory repeated in `/etc/environment`.
 
 Live-host harness: `tools/selftest/fulltest.sh` (T-16 block makes
 `/usr/local/sbin` world-writable).

@@ -18,7 +18,6 @@ import (
 	"fmt"
 	"path"
 	"sort"
-	"strings"
 
 	"linumerator/checks/pkg/gtfobins"
 	"linumerator/checks/probe"
@@ -29,37 +28,6 @@ import (
 // renamed copy (cp /bin/bash /tmp/x; chmod +s, or cp /usr/bin/find /srv/finder) is
 // still caught.
 var binLookupDirs = []string{"/bin", "/usr/bin", "/usr/local/bin", "/sbin", "/usr/sbin", "/usr/local/sbin"}
-
-// pruneDirs are never descended during the whole-filesystem walk: kernel virtual
-// trees that hold no real on-disk binaries. Pruning /dev also skips /dev/shm, so
-// a setuid binary there is NOT seen by this walk; T-05 covers /dev/shm (with /tmp
-// and /var/tmp) instead.
-var pruneDirs = map[string]bool{
-	"/proc": true, "/sys": true, "/dev": true,
-}
-
-// pruneFSTypes are filesystems the walk does not cross into, identified by the
-// mount table: kernel pseudo-filesystems (no real files) and network/automount
-// filesystems (which could hang the scan on a dead server). Real on-disk and
-// container filesystems - ext*, xfs, btrfs, tmpfs, overlay - are NOT pruned, so a
-// setuid binary anywhere on them is seen.
-var pruneFSTypes = map[string]bool{
-	// kernel pseudo-filesystems
-	"proc": true, "sysfs": true, "devtmpfs": true, "devpts": true,
-	"cgroup": true, "cgroup2": true, "mqueue": true, "hugetlbfs": true,
-	"debugfs": true, "tracefs": true, "securityfs": true, "pstore": true,
-	"bpf": true, "configfs": true, "fusectl": true, "binfmt_misc": true,
-	"rpc_pipefs": true, "selinuxfs": true, "nsfs": true, "efivarfs": true,
-	// network / automount filesystems (hang risk)
-	"nfs": true, "nfs4": true, "cifs": true, "smb3": true, "smbfs": true,
-	"ceph": true, "glusterfs": true, "afs": true, "autofs": true,
-	"fuse.sshfs": true, "fuse.s3fs": true, "fuse.rclone": true, "fuse.gvfsd-fuse": true,
-}
-
-// maxWalkDepth bounds the recursion as a safety net. The real directory tree is
-// acyclic (symlinks are never followed), so this is only paranoia against a
-// pathologically deep tree.
-const maxWalkDepth = 50
 
 // expectedSetuid are programs that ship setuid-root or setgid on Debian/Kali and
 // need it to work (they drop or check privileges internally, or the setgid bit
@@ -247,44 +215,9 @@ func hashFile(t probe.Target, p string) (string, bool) {
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(data))), true
 }
 
-// setuidFilesWalk lists every regular setuid/setgid file on the host, walking from
-// "/" (equivalent to "find / -perm -4000 -o -perm -2000"). Kernel pseudo-filesystems
-// and network/automount filesystems are pruned (pruneDirs / pruneFSTypes) so the
-// walk cannot hang or waste time; symlinks are never followed, so the real tree is
-// acyclic and the depth bound is only a safety net.
+// setuidFilesWalk lists every regular setuid/setgid file on the host through
+// the shared probe.SetIDFiles walk (pruned pseudo, network and host-share
+// filesystems; computed once per run).
 func setuidFilesWalk(t probe.Target) []probe.Permission {
-	prunedMounts := map[string]bool{}
-	for _, m := range t.Mounts() {
-		if pruneFSTypes[m.FSType] {
-			prunedMounts["/"+strings.Trim(m.Point, "/")] = true
-		}
-	}
-
-	var out []probe.Permission
-	var walk func(dir string, depth int)
-	walk = func(dir string, depth int) {
-		if depth > maxWalkDepth {
-			return
-		}
-		for _, entry := range t.Entries(dir) {
-			child := path.Join(dir, entry.Name())
-			if entry.IsDir() {
-				if pruneDirs[child] || prunedMounts[child] {
-					continue
-				}
-				walk(child, depth+1)
-				continue
-			}
-			// Only regular files carry an exploitable setuid bit; skip symlinks
-			// (the kernel ignores their bit) and sockets/devices/pipes without a stat.
-			if entry.Type() != 0 {
-				continue
-			}
-			if perm, ok, _ := t.StatFile(child); ok && (perm.SetUID() || perm.SetGID()) {
-				out = append(out, perm)
-			}
-		}
-	}
-	walk("/", 0)
-	return out
+	return probe.SetIDFiles(t)
 }

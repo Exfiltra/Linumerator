@@ -124,12 +124,49 @@ func TestDebianSpoolNotReadTwice(t *testing.T) {
 	}
 }
 
-func TestWritableSpoolFileItself(t *testing.T) {
+func TestWorldWritableSpoolFileNotReported(t *testing.T) {
+	// A world-writable (non-0600) spool crontab is NOT a path, even when a non-owner
+	// can reach and write it: cron refuses any spool crontab that is group- or
+	// world-writable ("INSECURE MODE (mode 0600 expected)") and never runs it, so a
+	// planted job would not execute (VM-verified on Ubuntu, CentOS, Kali, AlmaLinux).
+	// The spool dir is 1730 root:crontab (Debian/Ubuntu); bob is in group crontab, so
+	// he can search it and write the 0666 file - yet it is still not reportable.
 	env := newEnv(t).
+		WithGroups(map[string]int{"crontab": 107}).
+		Write("/etc/group", 0o644, "root:x:0:\nalice:x:1001:\nbob:x:1002:\nstaff:x:50:\ncrontab:x:107:bob\n").
+		Chown("/var/spool/cron/crontabs", 0, 107).
+		Chmod("/var/spool/cron/crontabs", 0o1730).
 		WriteOwned("/var/spool/cron/crontabs/alice", 0o666, 1001, 1001, "* * * * * /bin/true\n")
 	ex, reason := scan(env.Target())
-	if !ex || !strings.Contains(reason, "as alice") {
-		t.Fatalf("world-writable spool crontab missed: %v %q", ex, reason)
+	if ex {
+		t.Fatalf("world-writable spool crontab should be suppressed (cron ignores non-0600), got: %v %q", ex, reason)
+	}
+}
+
+func TestWritableSpoolFileBehindStockSpoolDirNotReported(t *testing.T) {
+	// Stock Ubuntu: 1730 root:crontab with no members; stock RHEL: /var/spool/cron
+	// 0700 root:root. Either way nobody but root and alice reaches the file
+	// (both VM-verified), so a 0666 mode alone is not a finding.
+	for _, layout := range []struct {
+		name string
+		dir  string
+		mode os.FileMode
+		gid  int
+	}{
+		{"debian", "/var/spool/cron/crontabs", 0o1730, 107},
+		{"rhel", "/var/spool/cron", 0o700, 0},
+	} {
+		t.Run(layout.name, func(t *testing.T) {
+			env := newEnv(t).
+				WithGroups(map[string]int{"crontab": 107}).
+				Mkdir(layout.dir, 0o755).
+				Chown(layout.dir, 0, layout.gid).
+				Chmod(layout.dir, layout.mode).
+				WriteOwned(layout.dir+"/alice", 0o666, 1001, 1001, "* * * * * /bin/true\n")
+			if ex, reason := scan(env.Target()); ex {
+				t.Fatalf("unreachable spool crontab reported: %s", reason)
+			}
+		})
 	}
 }
 

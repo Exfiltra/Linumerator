@@ -180,11 +180,15 @@ func (t Target) Writable(perm Permission, effect string) (Finding, bool) {
 // WritableFor is the Target form of WritableFor: it resolves writers through t.Writers,
 // inheriting both the read-only-mount gate and the admin/empty-group suppression.
 func (t Target) WritableFor(perm Permission, victim, effect string) (Finding, bool) {
-	scope, ownerControls, ok := t.Writers(perm, victim)
+	r, ok := t.WritersReach(perm, victim)
 	if !ok {
 		return Finding{}, false
 	}
-	return writableFinding(perm, victim, effect, scope, ownerControls), true
+	f := writableFinding(perm, victim, effect, r.Scope, r.OwnerOnly)
+	if r.Limit != "" {
+		f.Evidence += "; " + r.Limit
+	}
+	return f, true
 }
 
 // ReplaceableFor reports a file that is not itself writable but whose parent directory
@@ -198,7 +202,7 @@ func (t Target) ReplaceableFor(file, victim, effect string) (Finding, bool) {
 	if err != nil || !dperm.IsDir {
 		return Finding{}, false
 	}
-	var scope string
+	var r Reached
 	if dperm.Sticky() {
 		if dperm.Owner == "" || dperm.Owner == "root" || dperm.Owner == victim {
 			return Finding{}, false
@@ -206,17 +210,24 @@ func (t Target) ReplaceableFor(file, victim, effect string) (Finding, bool) {
 		if t.MountOf(dir).ReadOnly() {
 			return Finding{}, false
 		}
-		scope = "its owner " + dperm.Owner
-	} else {
-		s, _, ok := t.Writers(dperm, victim)
-		if !ok {
+		var ok bool
+		if r, ok = t.Reach(dir, Audience{Owner: dperm.Owner}, victim); !ok {
 			return Finding{}, false
 		}
-		scope = s
+	} else {
+		var ok bool
+		if r, ok = t.WritersReach(dperm, victim); !ok {
+			return Finding{}, false
+		}
+	}
+	scope := r.Scope
+	evidence := "sits in directory " + dir + " writable by " + scope + " (" + dperm.ModeString() + " " + dperm.OwnerString() + ")"
+	if r.Limit != "" {
+		evidence += "; " + r.Limit
 	}
 	return Finding{
 		Path:     file,
-		Evidence: "sits in directory " + dir + " writable by " + scope + " (" + dperm.ModeString() + " " + dperm.OwnerString() + ")",
+		Evidence: evidence,
 		Actor:    scope,
 		Gains:    victim,
 		Effect:   effect,

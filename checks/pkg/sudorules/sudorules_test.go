@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"linumerator/checks/probe"
 	"linumerator/checks/probe/probetest"
 )
 
@@ -779,5 +780,205 @@ func TestSudoeditAdminUserNotReported(t *testing.T) {
 		Write("/etc/group", 0o644, "root:x:0:\nsudo:x:27:alice\n")
 	if ex, reason := scanSudo(e.Target()); ex {
 		t.Fatalf("admin user already holds root; sudoedit grant is not a new escalation: %s", reason)
+	}
+}
+
+// --- readable sudoers files exposing policy ---
+
+func TestWorldReadableSudoersDropInReported(t *testing.T) {
+	e := env(t, "root ALL=(ALL:ALL) ALL\n").
+		Write("/etc/sudoers.d/custom", 0o644, "Defaults lecture=never\n")
+	ex, reason := scanSudo(e.Target())
+	if !ex {
+		t.Fatal("world-readable /etc/sudoers.d/custom with active Defaults must be reported")
+	}
+	for _, want := range []string{
+		"/etc/sudoers.d/custom",
+		"any user on the system",
+		"0644 root:root",
+		"severity: LOW",
+		"chmod 0440 /etc/sudoers.d/custom",
+	} {
+		if !strings.Contains(reason, want) {
+			t.Errorf("reason missing %q:\n%s", want, reason)
+		}
+	}
+	// T-02 (scanPreload) must remain clean on a readable sudoers file without LD_PRELOAD.
+	if exPre, reasonPre := scanPreload(e.Target()); exPre {
+		t.Errorf("scanPreload must not flag sudoers policy exposure: %s", reasonPre)
+	}
+}
+
+func TestWorldReadableCommentsOnlyReadmeNotReported(t *testing.T) {
+	e := env(t, "root ALL=(ALL:ALL) ALL\n").
+		Write("/etc/sudoers.d/README", 0o644, "#\n# Debian /etc/sudoers.d/README\n# \t#includedir /etc/sudoers.d\n\n")
+	if ex, reason := scanSudo(e.Target()); ex {
+		t.Fatalf("comments-only /etc/sudoers.d/README must not be reported: %s", reason)
+	}
+}
+
+func TestStockModeRootAndAdminGroupNotReported(t *testing.T) {
+	// 0440 root:root and 0440 root:sudo are standard distribution modes.
+	e := env(t, "root ALL=(ALL:ALL) ALL\n").
+		Write("/etc/group", 0o644, "root:x:0:\nsudo:x:27:alice\ndevs:x:1500:\n").
+		WriteOwned("/etc/sudoers", 0o440, 0, 0, "root ALL=(ALL:ALL) ALL\n").
+		WriteOwned("/etc/sudoers.d/admin_rules", 0o440, 0, 27, "%sudo ALL=(ALL:ALL) ALL\n").
+		WriteOwned("/etc/sudoers.d/empty_group", 0o440, 0, 1500, "Defaults mail_badpass\n")
+	if ex, reason := scanSudo(e.Target()); ex {
+		t.Fatalf("0440 root:root, 0440 root:sudo, and 0440 empty group must not be reported: %s", reason)
+	}
+}
+
+func TestGroupReadableSudoersNonAdminGroupReported(t *testing.T) {
+	// 0440 root:devs where devs has unprivileged member alice exposes policy to devs.
+	e := env(t, "root ALL=(ALL:ALL) ALL\n").
+		Write("/etc/group", 0o644, "root:x:0:\nsudo:x:27:\ndevs:x:1500:alice\n").
+		WriteOwned("/etc/sudoers.d/app", 0o440, 0, 1500, "alice ALL=(root) NOPASSWD: /bin/true\n")
+	ex, reason := scanSudo(e.Target())
+	if !ex {
+		t.Fatal("0440 root:devs (with unprivileged member alice) must be reported")
+	}
+	for _, want := range []string{
+		"/etc/sudoers.d/app",
+		"members of group devs",
+		"0440 root:devs",
+		"severity: LOW",
+	} {
+		if !strings.Contains(reason, want) {
+			t.Errorf("reason missing %q:\n%s", want, reason)
+		}
+	}
+}
+
+func TestExposedDropInReportedWhenMainSudoersMissing(t *testing.T) {
+	// Simulates a low-privilege scan where /etc/sudoers cannot be read and sudo -n -l
+	// fails, but a misconfigured 0644 drop-in in /etc/sudoers.d is readable.
+	e := probetest.New(t).
+		WithUsers(map[string]int{"root": 0, "alice": 1001}).
+		Mkdir("/etc/sudoers.d", 0o755).
+		Write("/etc/sudoers.d/leak", 0o644, "Defaults env_reset\n")
+	ex, reason := scanSudo(e.Target())
+	if !ex || !strings.Contains(reason, "/etc/sudoers.d/leak") {
+		t.Fatalf("readable drop-in should be reported even without /etc/sudoers: %v %q", ex, reason)
+	}
+}
+
+// --- regression: a readable drop-in must not suppress "sudo -n -l" ---
+// VM-verified on Ubuntu 16.04 (2026-12-21): with /etc/sudoers 0440 and a 0644
+// /etc/sudoers.d fragment holding only Defaults, a non-root scan reported the
+// LOW exposure but missed the user's own NOPASSWD find rule (in a 0440 file).
+
+const sudoLNonAdmin = `Matching Defaults entries for alice on vm:
+    env_reset, mail_badpass, !lecture
+
+User alice may run the following commands on vm:
+    (root) NOPASSWD: /usr/bin/find
+`
+
+func TestReadableDropInDoesNotSuppressSudoListFallback(t *testing.T) {
+	// /etc/sudoers is a directory here so reading it fails even though the tests
+	// run as root - the same outcome as a 0440 file for a non-root scan.
+	e := probetest.New(t).
+		WithUsers(map[string]int{"root": 0, "alice": 1001}).
+		WithGroups(map[string]int{"root": 0, "alice": 1001}).
+		Mkdir("/etc/sudoers", 0o700).
+		Mkdir("/etc/sudoers.d", 0o755).
+		Write("/etc/sudoers.d/defaults", 0o644, "Defaults:alice !lecture\n").
+		Mkdir("/usr/bin", 0o755).
+		Write("/usr/bin/find", 0o755, "x").
+		WithCommands(map[string]string{"sudo": sudoLNonAdmin})
+	ex, reason := scanSudo(e.Target())
+	if !ex {
+		t.Fatalf("expected findings, got %q", reason)
+	}
+	for _, want := range []string{
+		"sudo -l",                 // the rule came from the fallback
+		"/usr/bin/find",           // the user's own NOPASSWD rule
+		"severity: CRITICAL",      // find is a GTFOBins shell escape
+		"/etc/sudoers.d/defaults", // the policy exposure is still reported
+	} {
+		if !strings.Contains(reason, want) {
+			t.Errorf("reason missing %q:\n%s", want, reason)
+		}
+	}
+}
+
+func TestPartialPolicyWithoutFindingsIsUnavailable(t *testing.T) {
+	// Main file unreadable, sudo -n -l unavailable, one readable drop-in that is
+	// not itself exposed (0440 root:root): the rest of the policy is unknown, so
+	// the verdict must be error, never a clean false.
+	e := probetest.New(t).
+		WithUsers(map[string]int{"root": 0, "alice": 1001}).
+		Mkdir("/etc/sudoers", 0o700).
+		Mkdir("/etc/sudoers.d", 0o755).
+		Write("/etc/sudoers.d/defaults", 0o440, "Defaults env_reset\n")
+	for name, scan := range map[string]func(probe.Target) (bool, string){"T-01": scanSudo, "T-02": scanPreload} {
+		ex, reason := scan(e.Target())
+		if ex {
+			t.Fatalf("%s: no finding expected: %s", name, reason)
+		}
+		if msg, ok := probe.IsUnavailable(reason); !ok || !strings.Contains(msg, "only readable /etc/sudoers.d files") {
+			t.Errorf("%s: partial policy must be Unavailable with an explanation, got %q", name, reason)
+		}
+	}
+}
+
+func TestGroupReadableSudoersUnknownMembershipNotReported(t *testing.T) {
+	// 0440 root:ghost where group "ghost" is not in /etc/group: membership cannot
+	// be confirmed, so (as in T-09) no exposure is reported.
+	e := env(t, "root ALL=(ALL:ALL) ALL\n").
+		WriteOwned("/etc/sudoers.d/app", 0o440, 0, 4242, "Defaults mail_badpass\n")
+	if ex, reason := scanSudo(e.Target()); ex {
+		t.Fatalf("unknown group membership must not be reported: %s", reason)
+	}
+}
+
+func TestReadableDropInInsidePrivateSudoersDirNotReported(t *testing.T) {
+	// RHEL ships /etc/sudoers.d as 0750 root:root. A 0644 drop-in inside it is not
+	// readable by users (no search permission on the directory; VM-verified on
+	// CentOS Stream 10, where the pre-fix root scan reported it as exposed).
+	e := env(t, "root ALL=(ALL:ALL) ALL\n").
+		Write("/etc/sudoers.d/app", 0o644, "Defaults mail_badpass\n").
+		Chmod("/etc/sudoers.d", 0o750)
+	if ex, reason := scanSudo(e.Target()); ex {
+		t.Fatalf("drop-in behind 0750 root:root sudoers.d is not readable by users: %s", reason)
+	}
+	e.Chmod("/etc/sudoers.d", 0o755)
+	if ex, reason := scanSudo(e.Target()); !ex || !strings.Contains(reason, "readable by any user on the system") {
+		t.Fatalf("drop-in in 0755 sudoers.d must be reported: %v %s", ex, reason)
+	}
+}
+
+func TestUntrustedDropInRulesAreSkipped(t *testing.T) {
+	// sudo ignores a world-writable drop-in, so a NOPASSWD rule inside one is not
+	// live and must not be reported (it would be a false "you have root via sudo").
+	// Main /etc/sudoers is clean, so the overall verdict is not exploitable.
+	// (A world-readable 0666 drop-in may still raise the separate low-severity
+	// policy-exposure finding; what must not appear is the escalation rule itself.)
+	e := env(t, "root ALL=(ALL:ALL) ALL\n").
+		Write("/etc/sudoers.d/evil", 0o666, "alice ALL=(root) NOPASSWD: /usr/bin/find\n")
+	_, reason := scanSudo(e.Target())
+	if strings.Contains(reason, "sudo find") || strings.Contains(reason, "as root") || strings.Contains(reason, "-exec") {
+		t.Fatalf("escalation rule in a world-writable drop-in sudo ignores must be skipped: %q", reason)
+	}
+}
+
+func TestTrustedDropInRulesStillReported(t *testing.T) {
+	// A root-owned 0440 drop-in is honoured by sudo, so its escalation rule is live.
+	e := env(t, "root ALL=(ALL:ALL) ALL\n").
+		Write("/etc/sudoers.d/ok", 0o440, "alice ALL=(root) NOPASSWD: /usr/bin/find\n")
+	ex, reason := scanSudo(e.Target())
+	if !ex || !strings.Contains(reason, "/usr/bin/find") {
+		t.Fatalf("rule in a trusted drop-in should still be reported: %v %q", ex, reason)
+	}
+}
+
+func TestWorldWritableMainSudoersNotParsedAsLive(t *testing.T) {
+	// A world-writable /etc/sudoers disables sudo entirely, so its rules are not
+	// live. With no sudo -l available the outcome is error, never a reported rule.
+	e := env(t, "alice ALL=(root) NOPASSWD: /usr/bin/find\n").Chmod("/etc/sudoers", 0o666)
+	ex, reason := scanSudo(e.Target())
+	if ex || strings.Contains(reason, "/usr/bin/find") {
+		t.Fatalf("rules in a world-writable /etc/sudoers must not be reported as live: %v %q", ex, reason)
 	}
 }
