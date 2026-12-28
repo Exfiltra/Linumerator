@@ -1,6 +1,9 @@
 package docker
 
 import (
+	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -18,6 +21,7 @@ func TestDockerGroupMemberCanEscalate(t *testing.T) {
 		WithUsers(map[string]int{"root": 0, "alice": 1001}).
 		WithGroups(map[string]int{"root": 0, "docker": 998}).
 		Write("/usr/bin/docker", 0o755, "x").
+		Symlink("/lib/systemd/system/docker.socket", "/etc/systemd/system/sockets.target.wants/docker.socket").
 		Write("/etc/group", 0o644, "root:x:0:\ndocker:x:998:alice\n")
 	ex, reason := scan(env.Target())
 	if !ex || !strings.Contains(reason, "alice") {
@@ -30,6 +34,7 @@ func TestPrimaryGroupDockerMemberCounts(t *testing.T) {
 	env := probetest.New(t).
 		Write("/usr/bin/docker", 0o755, "x").
 		Write("/etc/passwd", 0o644, "root:x:0:0::/root:/bin/bash\nbob:x:1002:998::/home/bob:/bin/bash\n").
+		Symlink("/lib/systemd/system/docker.socket", "/etc/systemd/system/sockets.target.wants/docker.socket").
 		Write("/etc/group", 0o644, "root:x:0:\ndocker:x:998:\n")
 	if ex, reason := scan(env.Target()); !ex || !strings.Contains(reason, "bob") {
 		t.Fatalf("primary-group docker member missed: %v %q", ex, reason)
@@ -77,6 +82,7 @@ func TestUsernsRemapDoesNotHideGroupMember(t *testing.T) {
 		Write("/usr/bin/docker", 0o755, "x").
 		Write("/etc/docker/daemon.json", 0o644, `{"userns-remap": "default"}`).
 		Write("/etc/subuid", 0o644, "dockremap:100000:65536\n").
+		Symlink("/lib/systemd/system/docker.socket", "/etc/systemd/system/sockets.target.wants/docker.socket").
 		Write("/etc/group", 0o644, "root:x:0:\ndocker:x:998:alice\n")
 	ex, reason := scan(env.Target())
 	if !ex || !strings.Contains(reason, "alice") {
@@ -93,5 +99,455 @@ func TestDaemonPresentButNoMembersIsClean(t *testing.T) {
 		Write("/etc/group", 0o644, "root:x:0:\ndocker:x:998:\n")
 	if ex, reason := scan(env.Target()); ex {
 		t.Fatalf("docker installed with an empty group is not an escalation: %s", reason)
+	}
+}
+
+func TestWritablePodmanAndContainerdSocketsReported(t *testing.T) {
+	for _, tc := range []struct {
+		sock string
+		want string
+	}{
+		{"/run/podman/podman.sock", "podman --url unix:///run/podman/podman.sock"},
+		{"/run/containerd/containerd.sock", "ctr -a /run/containerd/containerd.sock"},
+		{"/run/crio/crio.sock", "crictl --runtime-endpoint unix:///run/crio/crio.sock"},
+		{"/run/k3s/containerd/containerd.sock", "ctr -a /run/k3s/containerd/containerd.sock"},
+	} {
+		env := probetest.New(t).Socket(tc.sock, 0o666)
+		ex, reason := scan(env.Target())
+		if !ex || !strings.Contains(reason, "CRITICAL") || !strings.Contains(reason, tc.want) {
+			t.Fatalf("%s: expected CRITICAL finding with %q, got %v %s", tc.sock, tc.want, ex, reason)
+		}
+	}
+}
+
+func TestStockRootOnlyPodmanSocketOnHostIsQuiet(t *testing.T) {
+	env := probetest.New(t).Socket("/run/podman/podman.sock", 0o660)
+	if ex, reason := scan(env.Target()); ex {
+		t.Fatalf("0660 root:root podman.sock on host must be quiet: %s", reason)
+	}
+}
+
+func TestRootlessPodmanSocketEscalatesToOwnerNotRoot(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs root to chown socket")
+	}
+	// Default 0700 /run/user/1001 blocks traversal -> quiet even if socket is 0666.
+	quiet := probetest.New(t).
+		WithUsers(map[string]int{"root": 0, "bob": 1001, "ann": 1002}).
+		WithGroups(map[string]int{"root": 0, "bob": 1001, "ann": 1002}).
+		Mkdir("/run/user/1001", 0o700).
+		Chown("/run/user/1001", 1001, 1001).
+		Mkdir("/run/user/1001/podman", 0o755).
+		Chown("/run/user/1001/podman", 1001, 1001).
+		Socket("/run/user/1001/podman/podman.sock", 0o666).
+		Chown("/run/user/1001/podman/podman.sock", 1001, 1001)
+	if ex, reason := scan(quiet.Target()); ex {
+		t.Fatalf("0700 /run/user/1001 must block traversal to rootless podman.sock: %s", reason)
+	}
+
+	// Loosened 0755 /run/user/1001 + 0666 socket -> HIGH (gains bob, not CRITICAL root).
+	open := probetest.New(t).
+		WithUsers(map[string]int{"root": 0, "bob": 1001, "ann": 1002}).
+		WithGroups(map[string]int{"root": 0, "bob": 1001, "ann": 1002}).
+		Mkdir("/run/user/1001", 0o755).
+		Chown("/run/user/1001", 1001, 1001).
+		Mkdir("/run/user/1001/podman", 0o755).
+		Chown("/run/user/1001/podman", 1001, 1001).
+		Socket("/run/user/1001/podman/podman.sock", 0o666).
+		Chown("/run/user/1001/podman/podman.sock", 1001, 1001)
+	ex, reason := scan(open.Target())
+	if !ex || !strings.Contains(reason, "HIGH") || !strings.Contains(reason, "-> bob") || strings.Contains(reason, "CRITICAL") {
+		t.Fatalf("connectable rootless podman.sock must be HIGH gaining bob: %v %s", ex, reason)
+	}
+}
+
+func TestPrivilegedContainerReportedCritical(t *testing.T) {
+	env := probetest.New(t).
+		Write("/run/.containerenv", 0o644, "engine=\"podman\"\n").
+		Write("/proc/self/status", 0o444, "Name:\tlinumerator\nCapEff:\t000001ffffffffff\nSeccomp:\t0\n").
+		Write("/proc/self/uid_map", 0o444, "         0          0 4294967295\n").
+		Write("/proc/self/attr/current", 0o444, "unconfined\n").
+		Mkdir("/sys/block/sda", 0o755).
+		Write("/dev/sda", 0o660, "")
+	ex, reason := scan(env.Target())
+	if !ex || !strings.Contains(reason, "CRITICAL") || !strings.Contains(reason, "CAP_SYS_ADMIN") || !strings.Contains(reason, "host root") || !strings.Contains(reason, "/dev/sda") {
+		t.Fatalf("privileged rootful container must be CRITICAL: %v %s", ex, reason)
+	}
+}
+
+func TestRootlessContainerWithFullCapsInUserNSIsQuiet(t *testing.T) {
+	// Rootless Podman gives full CapEff inside the child user namespace, but UID 0
+	// maps to host UID 1001: cannot mount host block devices -> must stay quiet.
+	env := probetest.New(t).
+		Write("/run/.containerenv", 0o644, "").
+		Write("/proc/self/status", 0o444, "Name:\tlinumerator\nCapEff:\t000001ffffffffff\n").
+		Write("/proc/self/uid_map", 0o444, "         0       1001          1\n         1     100000      65536\n")
+	if ex, reason := scan(env.Target()); ex {
+		t.Fatalf("rootless container with userns CapEff must NOT be flagged as host root escape: %s", reason)
+	}
+}
+
+func TestUnprivilegedContainerWithoutCapSysAdminIsQuiet(t *testing.T) {
+	// Standard default Docker/Podman cap set (0x00000000a80425fb) lacks CAP_SYS_ADMIN (0x200000).
+	env := probetest.New(t).
+		Write("/.dockerenv", 0o644, "").
+		Write("/proc/self/status", 0o444, "Name:\tlinumerator\nCapEff:\t00000000a80425fb\n").
+		Write("/proc/self/uid_map", 0o444, "         0          0 4294967295\n")
+	if ex, reason := scan(env.Target()); ex {
+		t.Fatalf("default unprivileged container without CAP_SYS_ADMIN must be quiet: %s", reason)
+	}
+}
+
+func TestHostCapSysAdminNotInContainerIsQuiet(t *testing.T) {
+	// Root on a bare host or VM has full CapEff and host uid_map, but no container markers.
+	env := probetest.New(t).
+		Write("/proc/self/status", 0o444, "Name:\tlinumerator\nCapEff:\t000001ffffffffff\n").
+		Write("/proc/self/uid_map", 0o444, "         0          0 4294967295\n")
+	if ex, reason := scan(env.Target()); ex {
+		t.Fatalf("bare host root must not be reported as a privileged container: %s", reason)
+	}
+}
+
+func TestMountedRuntimeSocketInsideUnprivilegedContainerReported(t *testing.T) {
+	// Inside an unprivileged container (-v /var/run/docker.sock:/var/run/docker.sock),
+	// even a 0660 root:root socket lets container root escape to the host.
+	env := probetest.New(t).
+		Write("/.dockerenv", 0o644, "").
+		Write("/proc/self/status", 0o444, "Name:\tlinumerator\nCapEff:\t00000000a80425fb\n").
+		WithMounts(
+			"overlay / overlay rw,relatime 0 0",
+			"/dev/sda1 /var/run/docker.sock ext4 rw,relatime 0 0",
+		).
+		Socket("/var/run/docker.sock", 0o660)
+	ex, reason := scan(env.Target())
+	if !ex || !strings.Contains(reason, "CRITICAL") || !strings.Contains(reason, "mounted inside this Docker container") {
+		t.Fatalf("mounted docker.sock inside container must be CRITICAL: %v %s", ex, reason)
+	}
+}
+
+// privilegedBase is a rootful container with CAP_SYS_ADMIN in the host user
+// namespace; each test below withholds one of the remaining --privileged signals.
+func privilegedBase(t *testing.T, seccomp, lsm string, disk bool) *probetest.Env {
+	env := probetest.New(t).
+		Write("/.dockerenv", 0o644, "").
+		Write("/proc/self/status", 0o444, "Name:\tlinumerator\nCapEff:\t00000000a82425fb\nSeccomp:\t"+seccomp+"\n").
+		Write("/proc/self/uid_map", 0o444, "         0          0 4294967295\n").
+		Write("/proc/self/attr/current", 0o444, lsm+"\n").
+		Mkdir("/sys/block/loop0", 0o755).
+		Write("/dev/loop0", 0o660, "")
+	if disk {
+		env.Mkdir("/sys/block/vda", 0o755).Write("/dev/vda", 0o660, "")
+	}
+	return env
+}
+
+func TestCapAddSysAdminUnderDefaultAppArmorIsQuiet(t *testing.T) {
+	// docker run --cap-add SYS_ADMIN: seccomp filter + docker-default profile.
+	if ex, reason := scan(privilegedBase(t, "2", "docker-default (enforce)", true).Target()); ex {
+		t.Fatalf("CAP_SYS_ADMIN under seccomp and AppArmor confinement must be quiet: %s", reason)
+	}
+}
+
+func TestCapSysAdminWithSeccompFilterIsQuiet(t *testing.T) {
+	if ex, reason := scan(privilegedBase(t, "2", "unconfined", true).Target()); ex {
+		t.Fatalf("a seccomp filter must keep the finding quiet: %s", reason)
+	}
+}
+
+func TestCapSysAdminUnderSELinuxContainerTypeIsQuiet(t *testing.T) {
+	if ex, reason := scan(privilegedBase(t, "0", "system_u:system_r:container_t:s0:c1,c2", true).Target()); ex {
+		t.Fatalf("SELinux container_t confinement must keep the finding quiet: %s", reason)
+	}
+}
+
+func TestPrivilegedWithoutHostDiskIsQuiet(t *testing.T) {
+	// Only loop devices visible: no host disk to mount.
+	if ex, reason := scan(privilegedBase(t, "0", "unconfined", false).Target()); ex {
+		t.Fatalf("no host disk node in /dev must keep the finding quiet: %s", reason)
+	}
+}
+
+func TestPrivilegedUnderSELinuxSpcTypeReported(t *testing.T) {
+	ex, reason := scan(privilegedBase(t, "0", "system_u:system_r:spc_t:s0", true).Target())
+	if !ex || !strings.Contains(reason, "/dev/vda") {
+		t.Fatalf("spc_t (SELinux super-privileged container) with a host disk must be reported: %v %s", ex, reason)
+	}
+}
+
+func TestInnerDaemonSocketInsideContainerIsQuiet(t *testing.T) {
+	// Docker-in-Docker: the container runs its own dockerd, so its 0660 root:root
+	// socket is not a mount point and is not a path to the host.
+	env := probetest.New(t).
+		Write("/.dockerenv", 0o644, "").
+		Write("/proc/self/status", 0o444, "Name:\tlinumerator\nCapEff:\t00000000a80425fb\n").
+		WithMounts("overlay / overlay rw,relatime 0 0").
+		Socket("/var/run/docker.sock", 0o660)
+	if ex, reason := scan(env.Target()); ex {
+		t.Fatalf("a container's own daemon socket (not bind-mounted) must not be reported as the host's: %s", reason)
+	}
+}
+
+func TestOpticalRemovableAndEmptyDevicesAreNotHostDisks(t *testing.T) {
+	env := privilegedBase(t, "0", "unconfined", false).
+		Mkdir("/sys/block/sr0", 0o755).Write("/dev/sr0", 0o660, "").
+		Mkdir("/sys/block/sdb", 0o755).Write("/sys/block/sdb/removable", 0o444, "1\n").Write("/dev/sdb", 0o660, "").
+		Mkdir("/sys/block/sdc", 0o755).Write("/sys/block/sdc/size", 0o444, "0\n").Write("/dev/sdc", 0o660, "")
+	if ex, reason := scan(env.Target()); ex {
+		t.Fatalf("optical, removable and empty block devices are not a host disk: %s", reason)
+	}
+	// With a real disk after the optical drive in /sys/block order, the disk is named.
+	env.Mkdir("/sys/block/vda", 0o755).Write("/sys/block/vda/size", 0o444, "41943040\n").Write("/dev/vda", 0o660, "")
+	if ex, reason := scan(env.Target()); !ex || !strings.Contains(reason, "/dev/vda") || strings.Contains(reason, "/dev/sr0") {
+		t.Fatalf("the host disk vda (not sr0) must be named: %v %s", ex, reason)
+	}
+}
+
+func TestPrivilegedUnderSELinuxUnconfinedTypeReported(t *testing.T) {
+	ex, reason := scan(privilegedBase(t, "0", "unconfined_u:unconfined_r:unconfined_t:s0-s0:c0.c1023", true).Target())
+	if !ex || !strings.Contains(reason, "/dev/vda") {
+		t.Fatalf("SELinux unconfined_t is not confining: %v %s", ex, reason)
+	}
+}
+
+func dockerGroupEnv(t *testing.T) *probetest.Env {
+	return probetest.New(t).
+		WithUsers(map[string]int{"root": 0, "alice": 1001}).
+		WithGroups(map[string]int{"root": 0, "docker": 998, "dockeradm": 997}).
+		Write("/usr/bin/docker", 0o755, "x").
+		Write("/etc/group", 0o644, "root:x:0:\ndockeradm:x:997:\ndocker:x:998:alice\n")
+}
+
+func TestDockerGroupWithoutEnabledDaemonIsQuiet(t *testing.T) {
+	// Rootless Docker host: binary and group exist, but no rootful socket and
+	// neither docker.socket nor docker.service is enabled.
+	if ex, reason := scan(dockerGroupEnv(t).Target()); ex {
+		t.Fatalf("docker group without a rootful daemon must be quiet: %s", reason)
+	}
+}
+
+func TestDockerGroupReportedWithStockSocket(t *testing.T) {
+	env := dockerGroupEnv(t).
+		Socket("/var/run/docker.sock", 0o660).
+		Chown("/var/run/docker.sock", 0, 998)
+	if ex, reason := scan(env.Target()); !ex || !strings.Contains(reason, "alice") {
+		t.Fatalf("member of the stock 0660 root:docker socket group must be reported: %v %s", ex, reason)
+	}
+}
+
+func TestDockerGroupQuietWhenSocketBelongsToOtherGroup(t *testing.T) {
+	env := dockerGroupEnv(t).
+		Socket("/var/run/docker.sock", 0o660).
+		Chown("/var/run/docker.sock", 0, 997)
+	if ex, reason := scan(env.Target()); ex {
+		t.Fatalf("socket group dockeradm: docker-group members cannot connect: %s", reason)
+	}
+	env2 := dockerGroupEnv(t).
+		Write("/etc/docker/daemon.json", 0o644, `{"group": "dockeradm"}`).
+		Symlink("/lib/systemd/system/docker.socket", "/etc/systemd/system/sockets.target.wants/docker.socket")
+	if ex, reason := scan(env2.Target()); ex {
+		t.Fatalf("daemon.json group dockeradm: docker-group members cannot connect: %s", reason)
+	}
+}
+
+func TestMountedRootlessDaemonSocketInContainerIsQuiet(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs root to chown socket")
+	}
+	// A rootless daemon's socket (owned by uid 1000) bind-mounted into a container
+	// grants that user, not host root.
+	env := probetest.New(t).
+		Write("/.dockerenv", 0o644, "").
+		Write("/proc/self/status", 0o444, "Name:\tlinumerator\nCapEff:\t00000000a80425fb\n").
+		WithMounts("overlay / overlay rw,relatime 0 0", "/dev/sda1 /var/run/docker.sock ext4 rw,relatime 0 0").
+		Socket("/var/run/docker.sock", 0o660).
+		Chown("/var/run/docker.sock", 1000, 1000)
+	ex, reason := scan(env.Target())
+	if strings.Contains(reason, "host root") || strings.Contains(reason, "-> root") || strings.Contains(reason, "CRITICAL") {
+		t.Fatalf("mounted socket owned by a non-root UID must not be reported as host root: %v %s", ex, reason)
+	}
+	if !ex || !strings.Contains(reason, "uid 1000") {
+		t.Fatalf("it is still a path to the socket owner (uid 1000): %v %s", ex, reason)
+	}
+}
+
+func TestNonRootOwnedRuntimeSocketGrantsOwnerNotRoot(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs root to chown socket")
+	}
+	env := probetest.New(t).
+		WithUsers(map[string]int{"root": 0, "ci": 1000, "eve": 1002}).
+		WithGroups(map[string]int{"root": 0, "ci": 1000, "eve": 1002}).
+		Socket("/var/run/docker.sock", 0o666).
+		Chown("/var/run/docker.sock", 1000, 1000)
+	ex, reason := scan(env.Target())
+	if !ex || !strings.Contains(reason, "-> ci") || strings.Contains(reason, "-> root") || strings.Contains(reason, "CRITICAL") {
+		t.Fatalf("a 0666 docker.sock owned by ci must escalate to ci (HIGH), not root: %v %s", ex, reason)
+	}
+}
+
+// mountedSocketEnv is an unprivileged Docker container with the host's stock
+// docker.sock bind-mounted in: 0660 root:<host docker gid>, where that GID has
+// no name in the container's /etc/group (S-03).
+func mountedSocketEnv(t *testing.T, mountOpts string) *probetest.Env {
+	return probetest.New(t).
+		WithUsers(map[string]int{"root": 0}).
+		WithGroups(map[string]int{"root": 0}).
+		Write("/.dockerenv", 0o644, "").
+		Write("/proc/self/status", 0o444, "Name:\tlinumerator\nCapEff:\t00000000a80425fb\nSeccomp:\t2\n").
+		WithMounts("overlay / overlay rw,relatime 0 0", "tmpfs /var/run/docker.sock tmpfs "+mountOpts+",nosuid,noexec,relatime 0 0").
+		Socket("/var/run/docker.sock", 0o660).
+		Chown("/var/run/docker.sock", 0, 129)
+}
+
+func TestMountedStockSocketWithUnnamedHostGroupIsContainerEscape(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs root to chown socket")
+	}
+	// The socket's group (host docker gid 129) is unknown inside the container, so
+	// the generic writable-socket rule would call it "members of group gid 129 ->
+	// root". The real path is the mount: container root reaches the host daemon.
+	// Exactly one finding, the mounted-socket escape, naming the group too.
+	ex, reason := scan(mountedSocketEnv(t, "rw").Target())
+	if !ex || !strings.Contains(reason, "host Docker socket is mounted inside this Docker container (0660 root:129)") {
+		t.Fatalf("bind-mounted stock host socket must be reported as the container escape: %v %s", ex, reason)
+	}
+	if !strings.Contains(reason, "container root and members of group gid 129 -> host root") {
+		t.Errorf("actor must be container root plus the socket's group: %s", reason)
+	}
+	if strings.Contains(reason, "is writable by") || strings.Count(reason, "severity:") != 1 {
+		t.Errorf("must be exactly one finding, not the generic writable-socket one: %s", reason)
+	}
+}
+
+func TestReadOnlyMountedStockSocketIsContainerEscape(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs root to chown socket")
+	}
+	// ":ro" does not stop connect(2) on a Unix socket, so it is still the escape.
+	ex, reason := scan(mountedSocketEnv(t, "ro").Target())
+	if !ex || !strings.Contains(reason, "mounted inside this Docker container") || !strings.Contains(reason, "container root") {
+		t.Fatalf("read-only bind-mounted host socket is still the container escape: %v %s", ex, reason)
+	}
+}
+
+func TestPrivilegedUnderSELinuxContainerRuntimeTypeReported(t *testing.T) {
+	// podman run --privileged with a host-mounted (not :Z-relabelled) binary as
+	// PID 1: spc_t has no entrypoint on usr_t/user_tmp_t, so the process stays in
+	// the runtime's own unconfined domain container_runtime_t (S-09).
+	ex, reason := scan(privilegedBase(t, "0", "unconfined_u:unconfined_r:container_runtime_t:s0", true).Target())
+	if !ex || !strings.Contains(reason, "/dev/vda") {
+		t.Fatalf("SELinux container_runtime_t is unconfined: %v %s", ex, reason)
+	}
+}
+
+func TestCapSysAdminUnderConfinedSELinuxContainerTypesIsQuiet(t *testing.T) {
+	for _, label := range []string{
+		"system_u:system_r:container_t:s0:c281,c754",
+		"system_u:system_r:container_init_t:s0:c1,c2",
+		"system_u:system_r:container_engine_t:s0:c1,c2",
+		"system_u:system_r:container_kvm_t:s0:c1,c2",
+		"system_u:system_r:container_runtime_tmpfs_t:s0", // substring trap: not the runtime domain
+	} {
+		if ex, reason := scan(privilegedBase(t, "0", label, true).Target()); ex {
+			t.Fatalf("%s is a confining container domain and must keep the finding quiet: %s", label, reason)
+		}
+	}
+}
+
+// staleSocket leaves a socket file with nothing listening on it, as a daemon
+// that stopped without unlinking its socket does: connect(2) gets ECONNREFUSED.
+func staleSocket(t *testing.T, env *probetest.Env, absolute string, mode os.FileMode) *probetest.Env {
+	t.Helper()
+	full := env.Path(absolute)
+	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	l, err := net.Listen("unix", full)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.(*net.UnixListener).SetUnlinkOnClose(false)
+	l.Close()
+	return env.Chmod(absolute, mode)
+}
+
+func TestStaleWritableSocketOnHostIsQuiet(t *testing.T) {
+	// A 0666 rootful Podman socket and a 0666 rootless one with nobody listening:
+	// connecting gets ECONNREFUSED, so neither grants anything.
+	env := probetest.New(t)
+	staleSocket(t, env, "/run/podman/podman.sock", 0o666)
+	if ex, reason := scan(env.Target()); ex {
+		t.Fatalf("a stale (unlistened) socket must not be reported: %s", reason)
+	}
+	// Control: the same path with a live listener is reported.
+	live := probetest.New(t).Socket("/run/podman/podman.sock", 0o666)
+	if ex, reason := scan(live.Target()); !ex || !strings.Contains(reason, "CRITICAL") {
+		t.Fatalf("live 0666 podman.sock must still be reported: %v %s", ex, reason)
+	}
+}
+
+func TestSocketListedInProcNetUnixIsLiveWithoutConnecting(t *testing.T) {
+	// /proc/net/unix lists the path as listening (e.g. a systemd socket unit):
+	// it is live, and the stale socket file on disk is not connected to.
+	env := probetest.New(t).
+		Write("/proc/net/unix", 0o444, "Num       RefCount Protocol Flags    Type St Inode Path\n"+
+			"0000000000000000: 00000002 00000000 00010000 0001 01 21781 /run/podman/podman.sock\n")
+	staleSocket(t, env, "/run/podman/podman.sock", 0o666)
+	if ex, reason := scan(env.Target()); !ex || !strings.Contains(reason, "CRITICAL") {
+		t.Fatalf("a socket listening per /proc/net/unix must be reported: %v %s", ex, reason)
+	}
+}
+
+func TestStaleMountedHostSocketInContainerIsQuiet(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs root to chown socket")
+	}
+	// The host daemon is stopped but its socket file was bind-mounted in.
+	env := probetest.New(t).
+		WithUsers(map[string]int{"root": 0}).
+		WithGroups(map[string]int{"root": 0}).
+		Write("/run/.containerenv", 0o644, "").
+		Write("/proc/self/status", 0o444, "Name:\tlinumerator\nCapEff:\t00000000a80425fb\nSeccomp:\t2\n").
+		WithMounts("overlay / overlay rw,relatime 0 0", "tmpfs /run/podman/podman.sock tmpfs rw,nosuid,nodev 0 0")
+	staleSocket(t, env, "/run/podman/podman.sock", 0o660)
+	env.Chown("/run/podman/podman.sock", 0, 0)
+	if ex, reason := scan(env.Target()); ex {
+		t.Fatalf("a stale mounted host socket is not an escape: %s", reason)
+	}
+}
+
+func TestMountedSocketInUserNamespacedContainerIsQuiet(t *testing.T) {
+	// Rootless Podman: container uid 0 is host uid 1001. The socket of uid 1001's
+	// rootless "podman system service" is owned by 1001 on the host and so shows
+	// as root-owned inside; connecting gives host uid 1001, not host root.
+	env := probetest.New(t).
+		WithUsers(map[string]int{"root": 0}).
+		WithGroups(map[string]int{"root": 0}).
+		Write("/run/.containerenv", 0o644, "").
+		Write("/proc/self/status", 0o444, "Name:\tlinumerator\nCapEff:\t00000000800405fb\nSeccomp:\t2\n").
+		Write("/proc/self/uid_map", 0o444, "         0       1001          1\n         1     589824      65536\n").
+		WithMounts("overlay / overlay rw,relatime 0 0", "tmpfs /run/podman/podman.sock tmpfs rw,nosuid,nodev 0 0").
+		Socket("/run/podman/podman.sock", 0o600)
+	if ex, reason := scan(env.Target()); ex {
+		t.Fatalf("mounted socket in a user-namespaced container must not claim host root: %s", reason)
+	}
+}
+
+func TestDockerGroupStaleSocketFallsBackToUnitCheck(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs root to chown socket")
+	}
+	// A stale 0660 root:docker socket with the daemon not set to start: the
+	// group reaches nothing.
+	env := dockerGroupEnv(t)
+	staleSocket(t, env, "/var/run/docker.sock", 0o660)
+	env.Chown("/var/run/docker.sock", 0, 998)
+	if ex, reason := scan(env.Target()); ex {
+		t.Fatalf("docker group with only a stale socket and no enabled unit must be quiet: %s", reason)
+	}
+	// With docker.socket enabled the daemon comes back, so the member is reported.
+	env.Symlink("/lib/systemd/system/docker.socket", "/etc/systemd/system/sockets.target.wants/docker.socket")
+	if ex, reason := scan(env.Target()); !ex || !strings.Contains(reason, "alice") {
+		t.Fatalf("enabled docker.socket: member must be reported: %v %s", ex, reason)
 	}
 }

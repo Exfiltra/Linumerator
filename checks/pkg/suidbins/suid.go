@@ -142,8 +142,9 @@ type renameMatcher struct {
 }
 
 type candidate struct {
-	name string // GTFOBins program name, e.g. "find"
-	path string // where its real copy lives, e.g. "/usr/bin/find"
+	name    string // GTFOBins program name, e.g. "find"
+	path    string // where its real copy lives, e.g. "/usr/bin/find"
+	symlink bool   // the path is itself a symlink (an alias), not the real binary
 }
 
 func newRenameMatcher(t probe.Target) *renameMatcher {
@@ -167,6 +168,14 @@ func (m *renameMatcher) match(perm probe.Permission) (string, bool) {
 	if !ok {
 		return "", false
 	}
+	// peers is name-sorted (buildIndex). Attribute the copy to the real binary:
+	// the first content match whose own path is not a symlink. Aliases that are
+	// only a symlink to a real binary (rbash -> bash, sh -> bash) must not shadow
+	// it, because an alias's setuid template can differ (e.g. sh omits -p, which a
+	// renamed copy of bash needs). Fall back to the first match only when every
+	// candidate with this content is itself a symlink (the real binary's own name
+	// is not a GTFOBins entry), so coverage is never lost.
+	alias := ""
 	for _, c := range peers {
 		csum, ok := m.hashes[c.path]
 		if !ok {
@@ -176,9 +185,18 @@ func (m *renameMatcher) match(perm probe.Permission) (string, bool) {
 			}
 			m.hashes[c.path] = csum
 		}
-		if csum == sum {
+		if csum != sum {
+			continue
+		}
+		if !c.symlink {
 			return c.name, true
 		}
+		if alias == "" {
+			alias = c.name
+		}
+	}
+	if alias != "" {
+		return alias, true
 	}
 	return "", false
 }
@@ -200,7 +218,7 @@ func (m *renameMatcher) buildIndex() {
 			if !ok || perm.Size == 0 {
 				continue
 			}
-			m.bySize[perm.Size] = append(m.bySize[perm.Size], candidate{name: nm, path: p})
+			m.bySize[perm.Size] = append(m.bySize[perm.Size], candidate{name: nm, path: p, symlink: m.t.IsSymlink(p)})
 			break // first install of this program is enough
 		}
 	}

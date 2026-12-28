@@ -26,6 +26,14 @@ scanned instead of the vendor copy) and handles two suffixes:
    (`^[ \t]*User[ \t]*=[ \t]*([^\s#;]*)`, multi-line). An empty `User=` resets the
    victim to root. The pattern stays on one line, so a bare `User=` never takes its
    value from the next line. A commented `#User=` does not match. No `User=` means root.
+   **`DynamicUser=yes`** (last boolean assignment wins, same matching rule) with no
+   non-empty `User=` makes the victim the dynamic account systemd allocates, named after
+   the unit prefix (`foo.service` and `foo@bar.service` → `foo`; a prefix that is not a
+   valid user name — e.g. containing `.` — gets systemd's hashed name, printed as
+   `_du<hash>`), shown as `as foo (DynamicUser)` and rated HIGH — but **only when the host systemd is known to be
+   >= 232**. systemd 229 (Ubuntu 16.04) logs `Unknown lvalue 'DynamicUser'` and runs the
+   unit as uid 0 (verified live), so on an older or undetermined systemd the victim stays
+   root. `DynamicUser=yes` together with `User=svc` keeps `svc`.
 4. **The unit file itself** is checked with `t.WritableFor(perm, victim, "its ExecStart
    runs as <victim>; rewrite it")` — whoever can edit it decides what runs. If the file
    is not writable, its directory is checked with `t.ReplaceableFor` (see *Writable
@@ -33,15 +41,56 @@ scanned instead of the vendor copy) and handles two suffixes:
    its writable directory`.
 5. **Every executed file**: each `Exec*` directive
    (`ExecStart`, `ExecStartPre`, `ExecStartPost`, `ExecReload`, `ExecStop`,
-   `ExecStopPost`) has its value taken after the `=` (`execValues`), systemd's
-   `-@+!:` prefixes stripped (`stripExecPrefixes`), and `execTargets` returns the
-   program when it is an absolute path, plus — when the program's base name is an
-   interpreter (`sh`, `bash`, `dash`, `zsh`, `ksh`, `python*`, `perl`, `ruby`,
-   `node`, `php`, `env`) — the first absolute argument, i.e. the script it runs.
+   `ExecStopPost`) has its key and value taken (`execLines`), and the
+   systemd.service(5) prefixes are parsed (`parseExecPrefixes`, any order). Each line
+   gets its own run-as account (`lineVictim`):
+
+   | Prefix / setting | Runs as | Needs systemd | Older systemd |
+   |---|---|---|---|
+   | `-` (ignore failure) | unit victim | any | — |
+   | `@` (next word is argv[0]) | unit victim; the argv[0] word is skipped when looking for an interpreter's script | any | — |
+   | `+` (full privileges) | **root**, whatever `User=`/`DynamicUser=` say | 231 | line ignored |
+   | `!` (no setuid/setgid/setgroups) | **root** | 235 | line ignored |
+   | `!!` | unit victim (a no-op on kernels with ambient capabilities, Linux >= 4.3) | 235 | line ignored |
+   | `:` (no `$VAR` expansion) | unit victim | 243 | line ignored |
+   | `PermissionsStartOnly=yes` | **root** for every `Exec*` line except `ExecStart=` | any | — |
+
+   "Line ignored" is systemd's own behaviour: an older parser logs `Executable path is not
+   absolute, ignoring: +/…` and never runs the line (verified on systemd 229 for `+`, `!`,
+   `!!` and `:`; on systemd 257 `+`/`!` ran as uid 0 and `!!` as the unit's
+   `User=nobody`). With an undetermined systemd version prefixes are honoured, so a `+`
+   or `!` line is reported as root rather than dropped.
+   `execTargets` then returns the program when it is an absolute path, plus — when the
+   program's base name is an interpreter (`sh`, `bash`, `dash`, `zsh`, `ksh`, `python*`,
+   `perl`, `ruby`, `node`, `php`, `env`) — the first absolute argument, i.e. the script it
+   runs. Paths that name the opening process's own objects (`/dev/stdin`, `/dev/stdout`,
+   `/dev/stderr`, `/dev/fd/*`, `/proc/self/*`, `/proc/thread-self/*`) are skipped
+   (`scannerRelative`): stat'ing them describes the scanner's file descriptors — live, a
+   low-privileged scan resolved `ExecStart=/bin/bash /dev/fd/3` to its own report log and
+   printed a CRITICAL "owned by <scanning user>" finding. `/proc/<pid>/…` is not skipped.
    Each target is checked with `t.WritableFor(perm, victim, "is executed by <unit> as
    <victim>")`. If the target is not writable, its directory is checked with
    `t.ReplaceableFor`, effect `it is executed by <unit> as <victim>; replace it via its
    writable directory`.
+   **ELF loader paths** (`elfRpathFindings`, `probe.Target.ELFLoaderPaths`): for an ELF
+   target, each `DT_RUNPATH` directory (or `DT_RPATH` when there is no `DT_RUNPATH`;
+   `$ORIGIN` expanded from the binary's real path) that is writable, or missing under a
+   writable ancestor, is reported. A binary with **no `DT_NEEDED`** entries
+   (`-nostdlib`, static-pie) loads no library of its own, so its loader path is searched
+   only for preloaded libraries. Verified with `LD_DEBUG=libs` on glibc 2.23 and 2.39
+   (`/etc/ld.so.preload` swapped in a private mount namespace):
+   - a preload named **without a `/`** (`libhook.so`), from `/etc/ld.so.preload` or
+     `LD_PRELOAD`, is looked up through the executable's `DT_RUNPATH` or `DT_RPATH`
+     (`find library=libvalpre.so … (RUNPATH from file nnrun)`);
+   - the dependencies of any preload (e.g. `libc.so.6`) are looked up through the
+     executable's `DT_RPATH`, never its `DT_RUNPATH`;
+   - a line commented out with `#` (to the end of the line) preloads nothing.
+
+   So a zero-`DT_NEEDED` binary is reported for its `DT_RPATH` when any preload is in
+   effect, and for its `DT_RUNPATH` only when a bare-name preload is. Preloads come from
+   `/etc/ld.so.preload` and from the unit's own `LD_PRELOAD` (`unitEnv`: `Environment=`
+   with quoting, `EnvironmentFile=` with optional `-`, an empty assignment clearing
+   earlier ones, file values overriding `Environment=`).
 6. **Every drop-in directory** `<dir>/<name>.d` on the drop-in search path that exists
    is checked with `t.CanCreateIn(dir, "root", "is the drop-in directory for <unit>; a
    new .conf here can set ExecStart= and User=")`. A writable one lets someone add a
@@ -72,16 +121,31 @@ Directory findings print a fix line instead of an abuse line:
 `User=`, so rewriting `Unit=` or `OnCalendar=` runs a unit of the attacker's choosing
 as root. The triggered service is covered by the `.service` pass.
 
-Writability is always the membership- and mount-aware `t.WritableFor`. Findings are
-sorted by path then evidence and passed through `probe.Dedupe`.
+Writability is always the membership- and mount-aware `t.WritableFor`. Findings for
+the same path with the same evidence — one writable program run by several units, or
+two binaries whose RUNPATH resolves to one directory — are merged (`mergeShared`): the
+most severe one is kept (so a root unit is never hidden behind a `User=svc` unit that
+shares the file) and its effect ends with `; also reached through <unit> as <victim>,
+…` naming every other unit. Findings are then sorted by path then evidence and passed
+through `probe.Dedupe`.
+
+**systemd version** (`detectSystemd`), read once per scan without starting a process
+where possible: systemd >= 231 installs `libsystemd-shared-<version>.so` in
+`/usr/lib/systemd`, `/lib/systemd`, `/usr/lib64/systemd`, `/lib64/systemd` or a
+multiarch `/usr/lib/<triplet>/systemd` (CentOS Stream 10:
+`/usr/lib64/systemd/libsystemd-shared-257-37.el10.so`); the highest version found
+wins. Without such a file (systemd < 231, e.g. 229 on Ubuntu 16.04) it falls back to
+`systemctl --version`. If neither answers, the version is unknown.
 
 ## Severity
 
 No T-08 finding sets `Sev`, and none carries GTFOBins capabilities, so
 `Finding.Severity()` computes from the victim: **CRITICAL** when the unit runs as root
 (including every `.timer`, every writable drop-in and every writable drop-in
-directory finding) and **HIGH** when the
-effective `User=` names another account.
+directory finding, every `+`/`!` line, every non-`ExecStart` line under
+`PermissionsStartOnly=yes`, and `DynamicUser=yes` on systemd < 232 or an undetermined
+version) and **HIGH** when the effective `User=` names another account or the unit
+runs as a dynamic user on systemd >= 232.
 
 ## Not reported
 
@@ -89,7 +153,7 @@ effective `User=` names another account.
 |---|---|
 | Masked units (symlink to `/dev/null`) and any other non-regular file | `t.StatFile` (`Mode.IsRegular()`) |
 | Dangling symlinks and unreadable units — skipped individually, the walk continues | `unitFindings` (`t.Read` error → `nil`) |
-| Commented `#User=`/`;`-commented `Exec*` lines | `userLine` anchors on `^[ \t]*User`, `execValues` skips `#`/`;` lines |
+| Commented `#User=`/`;`-commented `Exec*` lines | `userLine` anchors on `^[ \t]*User`, `execLines` skips `#`/`;` lines |
 | A drop-in masked by a same-named file in a higher-priority directory (neither its content nor its writability is considered) | `dropIns` |
 | Drop-in files that do not end in `.conf` | `dropIns` |
 | A relative or non-path `ExecStart` value (`ExecStart=true`) | `execTargets` keeps only tokens starting with `/` |
@@ -101,6 +165,10 @@ effective `User=` names another account.
 | The same unit name found again in a lower-priority directory | `seenUnit` / `seenTimer` |
 | Group-write where the group is `root`, the victim's own group, an admin group (`sudo`, `wheel`, `admin`, `root`), or a group with no non-root member | `probe.Target.Writers` / `GroupConfersAccess` |
 | Any writable mode on a read-only mount | `probe.Target.Writers` |
+| An `Exec*` line whose prefix the host systemd predates (`+` < 231, `!`/`!!` < 235, `:` < 243) — systemd ignores the line | `lineVictim` |
+| Scanner-relative targets (`/dev/std*`, `/dev/fd/*`, `/proc/self/*`, `/proc/thread-self/*`) | `scannerRelative` |
+| The loader paths of an ELF with no `DT_NEEDED` while no library is preloaded (`/etc/ld.so.preload`, unit `LD_PRELOAD`); its RUNPATH also while every preload is named by path | `probe.Target.ELFLoaderPathsWithPreload` |
+| An `Exec*` command cleared by a later empty assignment of the same key (`ExecStart=` in a drop-in), applied in unit-then-drop-in order | `execLines` |
 
 ## Expected output
 
@@ -323,9 +391,10 @@ service account must not hold a program that runs as root. Prefer vendor units i
   exists only in `/run/systemd/system` or `/usr/local/lib/systemd/system` is not scanned.
 - **No template or type-wide drop-ins.** `foo@bar.service` does not also read
   `foo@.service.d/`, and `service.d/` (applies to every service) is not read.
-- **An `ExecStart=` reset is not honoured.** An empty `ExecStart=` in a drop-in clears
-  earlier commands in systemd, but T-08 still checks the cleared programs too (a possible
-  extra finding, never a missed one).
+- **Exec resets follow the modelled load order only.** An empty `ExecStart=` (or any
+  `Exec*=`) clears earlier commands of that key across the unit and its drop-ins in the
+  order `dropIns` applies them; template (`foo@.service.d`) and type-wide drop-ins are not
+  read (see above), so a reset there is missed.
 - **Only `.service` and `.timer`.** `.socket`, `.path`, `.mount`, `.automount` and
   generator output are not scanned, nor are user units
   (`/etc/systemd/user`, `~/.config/systemd/user`).
@@ -339,10 +408,21 @@ service account must not hold a program that runs as root. Prefer vendor units i
   that would let someone create a missing `<unit>.d`.
 - **An unreadable unit directory reads as clean** (`t.Entries` returns nil for both
   "absent" and "permission denied").
+- **Loader search order is not simulated.** A writable directory listed after one that
+  already holds every needed library is still reported, although ld.so stops at the
+  first match for the binary's own `DT_NEEDED` (a transitive dependency may still reach
+  it). `LD_LIBRARY_PATH` is not considered; `LD_PRELOAD` from `PassEnvironment=`, the
+  manager's own environment or specifier/variable expansion is not resolved.
+- **`!!` is treated as a no-op.** On a kernel without ambient capabilities (< 4.3) it
+  behaves like `!` (root); T-08 does not check the kernel and reports the unit's account.
+- **The hashed dynamic user name is not computed.** An invalid prefix is labelled
+  `_du<hash>` instead of systemd's actual `_du<16 hex>` name.
+- **Version from the installed files.** After a package upgrade without
+  `systemctl daemon-reexec`, PID 1 may still run the older version.
 
 ## Tests
 
-`systemctlservices_test.go` (24 test functions):
+`systemctlservices_test.go`:
 
 | Test | What it pins |
 |---|---|
@@ -370,3 +450,24 @@ service account must not hold a program that runs as root. Prefer vendor units i
 | `TestExecTargetInStickyRootDirNotReported` | target in a `1777 root:root` dir → clean |
 | `TestWritableFileSuppressesDirFinding` | file and dir both writable → one finding (the file) |
 | `TestWritableDropInDirReported` | `<unit>.d` at `0777` with a `0644` conf → reported |
+| `TestExecStartELFWithWritableOriginRunpathIsCritical` and the other `*Rpath*`/`*Runpath*`/`TestOriginExpandsFromSymlinkTarget` tests | ELF loader paths (the test ELF carries `DT_NEEDED libc.so.6`) |
+| `TestZeroNeededRunpathNotReported` | RUNPATH, no `DT_NEEDED`, writable dir → clean |
+| `TestZeroNeededRpathWithoutPreloadNotReported` / `…WithCommentOnlyPreloadNotReported` | RPATH, no `DT_NEEDED`, no (effective) `/etc/ld.so.preload` → clean |
+| `TestZeroNeededRpathWithPreloadReported` | RPATH, no `DT_NEEDED`, `/etc/ld.so.preload` names a library → CRITICAL |
+| `TestPreloadCommentToEndOfLineIgnored` | `# /usr/lib/libhook.so  (disabled)` preloads nothing |
+| `TestBareNamePreloadFileUsesRunpath` / `TestPathPreloadFileDoesNotUseRunpath` | RUNPATH reported for a bare-name preload, not for a path preload |
+| `TestUnitEnvironmentBareLDPreloadUsesRunpath` / `TestUnitEnvironmentFileLDPreloadUsesRpath` / `TestUnitEnvironmentResetClearsLDPreload` | unit `Environment=`/`EnvironmentFile=` `LD_PRELOAD`, and its reset |
+| `TestExecStartResetInDropIn` / `TestExecResetClearsOnlyItsKey` / `TestExecResetFollowsDropInOrder` | empty `Exec*=` clears earlier commands of that key only, in drop-in file-name order, and a masked drop-in's reset does not apply |
+| `TestDynamicUserInvalidPrefixGetsGenericLabel` | `val.c.service` → `_du<hash>` |
+| `TestDynamicUserIsUnprivilegedOnModernSystemd` | `DynamicUser=yes`, systemd 256 → `-> dyn`, HIGH |
+| `TestDynamicUserIsRootOnOldSystemd` / `…WhenVersionUnknown` | systemd 229 (via `systemctl --version`) or no version → root, CRITICAL |
+| `TestDynamicUserTemplateNameAndDropInReset` | `worker@.service` → `worker`; drop-in `DynamicUser=no` → root |
+| `TestDynamicUserWithUserKeepsUser` | `DynamicUser=yes` + `User=svc` → `svc` |
+| `TestPlusPrefixRunsAsRoot` / `TestPlusPrefixOverridesDynamicUser` | `+` → root despite `User=`/`DynamicUser=` |
+| `TestPlusPrefixIgnoredOnOldSystemd` | `+` line on systemd 229 → not reported |
+| `TestBangPrefixesAndColon` | `!` → root, `!!` → `User=`; `!` and `:` ignored on systemd 229 |
+| `TestPermissionsStartOnlyRunsPreAsRoot` | `ExecStartPre` → root, `ExecStart` → `User=` |
+| `TestAtPrefixSkipsArgv0` | `@/bin/sh /bin/sh /opt/job.sh` checks `/opt/job.sh` |
+| `TestScannerRelativeTargetsIgnored` | `/dev/fd/3`, `/dev/stdin`, `/proc/self/…` targets → clean |
+| `TestSharedWritablePathKeepsRootVictimAndNamesAllUnits` | one finding, CRITICAL, other units named |
+| `TestSharedRunpathDirNamesBothUnits` | a RUNPATH dir reached from two units names both |

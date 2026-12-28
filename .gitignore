@@ -8,6 +8,7 @@
 /release/
 
 /docs/reviews/
+/docs/research/
 
 # --- Scanner output -------------------------------------------------------
 # Every run writes a report log to the working directory. A report describes a

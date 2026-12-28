@@ -120,6 +120,85 @@ To stay safe to run on a live system and to avoid false alarms, Linumerator neve
 - copies secrets into its output — it reports that a file such as the password-hash file is
   readable, never its contents.
 
+## 8. A session socket you can reach is control; an agent socket you can reach is not
+
+A `tmux` or `screen` server runs as its owner and does whatever a connecting client asks, so
+being able to connect to its socket is a shell as that owner — a root-owned socket is a root
+shell. This was confirmed directly: an ordinary user connected to a root `tmux` socket and ran
+a command as root. Linumerator reports such a socket.
+
+An `ssh-agent` socket is different, even though it looks similar. The agent checks **who** is
+connecting and refuses anyone whose account does not match its own — so making the socket
+world-writable does **not** let another user borrow the loaded keys. This was tested the same
+way: with the socket opened to everyone, a second user was still refused. Reporting a writable
+agent socket as a way in would be a false alarm, so Linumerator does not — it reports only the
+session sockets that genuinely hand over control. This is the same discipline as the setuid and
+root-group cases above: the permission bit is not the whole story; what the program actually
+does with the connection decides whether it is a finding.
+
+The same holds for the session programs themselves, and it changes between versions. Newer
+tmux (3.3 and later) keeps its own list of who may connect and turns everyone else away, even
+when the socket is open to all; only a person the session owner explicitly added gets in. GNU
+screen behaves similarly — tested with everything opened up, it still refused another user.
+So Linumerator asks the program's own list on newer tmux, and does not report screen at all.
+
+When Linumerator does need to ask a tmux session for its list, it asks **as the session's
+owner**, never as root. Whatever is listening on a socket can tell the connecting tmux client
+to start a program, so a scanner connecting as root to a socket someone else controls would
+hand that person root. An assessment tool must never become the way in.
+
+## 9. A container socket, or being in the `docker` group, only matters if a rootful daemon answers
+
+Talking to a container runtime's socket is a root shell on the host — *when the daemon on the
+other end runs as root*. That is not a given. The daemon owns the socket it listens on, so a
+socket owned by an ordinary user belongs to a **rootless** Docker or Podman: connecting to it
+gives you that user, not root. Linumerator looks at who owns the socket and reports the owner it
+actually hands over — root for a root-owned socket, the ordinary user (a lesser finding) for a
+rootless one. The same correction applies inside a container: a daemon socket mounted in from
+the host is an escape to host root only if it is the host's root-owned socket, not the
+container's own rootless one.
+
+Being in the `docker` group is reported the same careful way. The group only reaches root if
+there is actually a rootful daemon for its members to talk to: the group owns a running socket,
+or the service is set to start on its own. On a rootless-Docker host the group exists but leads
+nowhere, and if the socket has been handed to a different group the `docker` group cannot use it
+at all. Linumerator checks for a reachable rootful daemon before reporting the group; the group
+on its own is not a finding.
+
+## 10. Having a powerful capability in a container is not the same as being able to escape
+
+A container that holds `CAP_SYS_ADMIN` looks like it can mount the host's disk and walk out. In
+practice a single capability is rarely enough: the default seccomp filter blocks the `mount`
+call, an AppArmor or SELinux profile confines what the process can touch, and the host's disks
+may not even be visible inside the container. Reporting "has CAP_SYS_ADMIN" as an escape would
+raise an alarm on ordinary hardened containers that cannot actually get out. Linumerator reports
+the escape only when every piece is in place at once: the capability is held in the host's own
+user namespace, no seccomp filter is applied, no confining security profile is in force, and a
+real host disk is present to mount. Short of all four, it stays quiet.
+
+## 11. The loader does not search every library path the same way
+
+A writable directory in a program's built-in library search path (its RPATH/RUNPATH) lets an
+attacker drop a malicious library the program will load. But the dynamic loader has rules about
+which of those paths it actually uses, and a path it never consults is not a way in. Two rules
+matter. First, a program can carry both an old-style `RPATH` and a newer `RUNPATH`; when it has
+both, the loader uses only the `RUNPATH` and ignores the `RPATH` entirely — so a writable
+`RPATH` directory on such a program is a false alarm. Second, these paths often contain the
+token `$ORIGIN`, meaning "the directory the program really lives in" — and the loader expands it
+from the program's real location, following any symlink, not from the name used to launch it.
+Linumerator follows both rules: it checks `RUNPATH` in preference to `RPATH`, and resolves
+`$ORIGIN` against the binary's real path, so it names the directory the loader will genuinely
+search.
+
+A third rule: the loader only searches these paths when it has a library to find. A program
+built with no library dependencies at all (no `DT_NEEDED` entries — `-nostdlib` or static
+builds) loads nothing of its own; testing with `LD_DEBUG=libs` confirmed the loader never
+looked in its library path. The exception is a preloaded library (from `/etc/ld.so.preload` or
+an `LD_PRELOAD` the service sets): one named without a directory is looked up through the
+program's `RUNPATH` or `RPATH`, and the preload's own dependencies through its `RPATH`.
+Linumerator skips the dependency-free case unless such a preload is in effect. A line commented
+out with `#` in `/etc/ld.so.preload` preloads nothing and does not count.
+
 ---
 
 **In short:** Linumerator reports a problem when there is a real way for an attacker to use it,

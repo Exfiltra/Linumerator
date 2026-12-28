@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 #
 # fulltest.sh — plant privilege-escalation + false-positive scenarios covering
-# ALL checks (T-01..T-18), so you can run the scanner by hand and eyeball its
+# ALL live checks (T-01..T-27, including T-20/T-21/T-23/T-24/T-26/T-27 and the
+# named-ACL false negative), so you can run the scanner by hand and eyeball its
 # output against the manifest this prints. Pairs with fulltest-revert.sh.
 #
 # IT MODIFIES REAL SYSTEM STATE: /etc/group, /etc/shadow mode, an /etc/ssh host-key
@@ -244,6 +245,83 @@ else
   say "FP #11: planted but sshd_config has NO Include for sshd_config.d -> sshd and scanner ignore it (not exercised on this host)"
 fi
 
+# ---------------------------------------------------------------- T-20 writable critical config
+hd "T-20 writable critical root config  (see as: anyone)"
+mkdir -p /etc/modprobe.d
+printf '# st_t20 install-hook target\n' > /etc/modprobe.d/st_t20.conf
+chown root:root /etc/modprobe.d/st_t20.conf; chmod 0666 /etc/modprobe.d/st_t20.conf
+say "POSITIVE: /etc/modprobe.d/st_t20.conf 0666 (modprobe loads it regardless of owner -> root code exec via install=)"
+
+# ----------------------------------------------- ACL-on-file false negative (gap #7), via T-20
+hd "ACL-on-file (gap #7): mode reads root:root 0640, a named POSIX ACL grants write"
+printf '# st_acl install-hook target\n' > /etc/modprobe.d/st_acl.conf
+chown root:root /etc/modprobe.d/st_acl.conf; chmod 0640 /etc/modprobe.d/st_acl.conf
+if command -v setfacl >/dev/null && setfacl -m "u:$LOW:rw" /etc/modprobe.d/st_acl.conf 2>/dev/null; then
+  say "POSITIVE: /etc/modprobe.d/st_acl.conf 0640 root:root + setfacl u:$LOW:rw"
+  say "          -> T-20 must report $LOW as a writer VIA POSIX ACL (the mode bits hide it)"
+else
+  rm -f /etc/modprobe.d/st_acl.conf; say "(setfacl unavailable; ACL false-negative case skipped)"
+fi
+
+# ---------------------------------------------------------------- T-23 sshd configuration
+hd "T-23 sshd configuration  (see as: anyone; drop-in honoured only where sshd Includes it)"
+[ -d /etc/ssh/sshd_config.d ] || { mkdir -p /etc/ssh/sshd_config.d; touch "$ROOT/.made_sshd_confd"; }
+printf 'StrictModes no\n' > /etc/ssh/sshd_config.d/st_t23.conf
+chmod 0666 /etc/ssh/sshd_config.d/st_t23.conf
+if grep -Eq '^[[:space:]]*Include[[:space:]].*sshd_config\.d' /etc/ssh/sshd_config 2>/dev/null; then
+  say "POSITIVE: /etc/ssh/sshd_config.d/st_t23.conf 0666 + 'StrictModes no' (Included -> writable drop-in AND StrictModes no)"
+else
+  say "NOTE: planted st_t23.conf but sshd_config has NO Include -> sshd and T-23 ignore it (not exercised on OpenSSH < 7.3)"
+fi
+
+# ---------------------------------------------------------------- T-18 process command-line secret
+hd "T-18 process command-line secret  (see as: anyone; /proc/<pid>/cmdline is world-readable)"
+if command -v python3 >/dev/null; then
+  su "$VIC" -c 'nohup python3 -c "import time; time.sleep(1800)" --password=Cmdln3S3cret_t18 >/dev/null 2>&1 &' 2>/dev/null \
+    && say "POSITIVE: a $VIC process carries --password=Cmdln3S3cret_t18 on its argv (readable cross-account)"
+else
+  say "(python3 missing; T-18 cmdline fixture skipped)"
+fi
+
+# ---------------------------------------------------------------- T-21 extra security sysctls
+hd "T-21 extra system security sysctls  (see as: anyone; ptrace_scope=0 already set by T-03)"
+save_val /proc/sys/fs/suid_dumpable
+echo 1 > /proc/sys/fs/suid_dumpable 2>/dev/null && say "POSITIVE: fs.suid_dumpable=1 (setuid programs dump core)"
+save_val /proc/sys/fs/protected_symlinks
+echo 0 > /proc/sys/fs/protected_symlinks 2>/dev/null && say "POSITIVE: fs.protected_symlinks=0 (symlink attacks in sticky dirs)"
+
+# ---------------------------------------------------------------- T-24 writable SysV init script
+hd "T-24 writable SysV init script  (see as: anyone; systemd-sysv-generator runs it as root)"
+mkdir -p /etc/init.d
+printf '#!/bin/sh\n### BEGIN INIT INFO\n# Provides: st_t24\n### END INIT INFO\ntrue\n' > /etc/init.d/st_t24
+chown root:root /etc/init.d/st_t24; chmod 0777 /etc/init.d/st_t24
+say "POSITIVE: /etc/init.d/st_t24 0777 (writable init script -> root code exec on service start/boot)"
+
+# ---------------------------------------------------------------- T-26 connectable session socket
+hd "T-26 connectable tmux session socket  (see as: anyone)"
+if command -v python3 >/dev/null; then
+  mkdir -p /tmp/tmux-0
+  nohup python3 -c 'import socket,os,time; os.makedirs("/tmp/tmux-0",exist_ok=True); s=socket.socket(socket.AF_UNIX); s.bind("/tmp/tmux-0/default"); s.listen(1); os.chmod("/tmp/tmux-0/default",0o777); time.sleep(1800)' >/dev/null 2>&1 &
+  echo $! > "$ROOT/.t26pid"
+  sleep 1
+  say "POSITIVE: listening root-owned socket /tmp/tmux-0/default 0777 (tmux path) -> T-26 CRITICAL (any user can connect)"
+else
+  say "(python3 missing; T-26 socket fixture skipped)"
+fi
+
+# ---------------------------------------------------------------- T-27 passwordless databases
+hd "T-27 passwordless local databases  (see as: anyone; configs are read, never connected to)"
+[ -d /etc/postgresql ] || { mkdir -p /etc/postgresql; touch "$ROOT/.made_pg"; }
+mkdir -p /etc/postgresql/14/main
+printf '# TYPE DB USER METHOD\nlocal all all trust\n' > /etc/postgresql/14/main/pg_hba.conf
+say "POSITIVE: pg_hba.conf 'local all all trust' (passwordless PostgreSQL superuser)"
+[ -d /etc/redis ] || { mkdir -p /etc/redis; touch "$ROOT/.made_redis"; }
+printf 'port 6379\nbind 127.0.0.1\n# requirepass intentionally unset\n' > /etc/redis/redis.conf
+say "POSITIVE: /etc/redis/redis.conf with no requirepass"
+[ -d /etc/my.cnf.d ] || { mkdir -p /etc/my.cnf.d; touch "$ROOT/.made_mycnfd"; }
+printf '[mysqld]\nskip-grant-tables\n' > /etc/my.cnf.d/st_t27.cnf
+say "POSITIVE: /etc/my.cnf.d/st_t27.cnf skip-grant-tables (MySQL auth disabled)"
+
 # ---------------------------------------------------------------- manifest
 hd "MANIFEST — run your tool, then compare"
 cat <<'EOF'
@@ -284,6 +362,15 @@ cat <<'EOF'
  T-18   any     FP #11: PermitEmptyPasswords = MEDIUM, and ONLY where sshd_config has an
                         Include for sshd_config.d (not exercised on OpenSSH < 7.3)
  T-18   stlow   MEDIUM: stlow .bash_history inline password
+ T-18   any     DETECT: stvic process argv --password=Cmdln3S3cret_t18 (cmdline scan)
+ T-20   any     DETECT: /etc/modprobe.d/st_t20.conf 0666 (writable, modprobe honours it)
+ ACL#7  any     DETECT: /etc/modprobe.d/st_acl.conf 0640 root:root -> stlow writer VIA POSIX ACL
+ T-21   any     DETECT: fs.suid_dumpable=1; fs.protected_symlinks=0 (plus ASLR above)
+ T-23   any     DETECT: sshd StrictModes no + writable drop-in — ONLY where sshd_config Includes
+                        sshd_config.d (not exercised on OpenSSH < 7.3, e.g. Ubuntu 16.04)
+ T-24   any     DETECT: /etc/init.d/st_t24 0777 (writable SysV init script -> root)
+ T-26   any     DETECT: /tmp/tmux-0/default 0777 listening socket (CRITICAL, any user connects)
+ T-27   any     DETECT: pg_hba 'trust'; redis no requirepass; my.cnf.d skip-grant-tables
 EOF
 
 hd "DONE — planted. Run the scanner, then: sudo ./fulltest-revert.sh"

@@ -62,6 +62,34 @@ directory's owner always counts as able to search it). A
 group-readable file whose group has no non-root member, or is an admin group, is not
 exposed (`t.GroupConfersAccess`); a group missing from `/etc/group` is kept.
 
+**High-value, directly-usable artifacts** (`highvalue.go`, gap item G-9, CHANGE-22) —
+reported with the same `readersOtherThan` exposure test unless noted:
+- **Kerberos keytabs** (`/etc/krb5.keytab`, `/etc/*.keytab`, format version `05 01`/`05 02`)
+  readable by a non-owner — HIGH. A readable keytab lets another account authenticate as
+  its principals (verified live: an unprivileged `kinit -kt` obtained a TGT).
+- **Kerberos FILE credential caches** (`/tmp/krb5cc*`, `/run/user/*/krb5cc*`, version
+  `05 01`..`05 04`) readable by a non-owner — HIGH, **including root's**: a TGT is a
+  Kerberos network identity, not local uid 0. `KEYRING:` and `KCM:` caches (the CentOS 10
+  default) are not files and are out of scope.
+- **Wildcard r-services trust** (`+` in the host or user field of `/etc/hosts.equiv` or
+  `~/.rhosts`; `+@netgroup` is not a wildcard). Files glibc `ruserok` refuses are skipped:
+  group/world-writable, or owned by anyone but the user/root (`.rhosts`) or root
+  (`hosts.equiv`). `hosts.equiv` never applies to root. Severity depends on whether
+  rlogind/rshd listens (TCP 513/514 in `/proc/net/tcp{,6}`): LOW ("inert") with no
+  listener; HIGH with one, CRITICAL for root's `.rhosts`.
+- **Mount-option `password=`** in `/proc/mounts`, and in `/etc/mtab` only when it is a real
+  file (it is a symlink to `/proc/self/mounts` on current systems) — HIGH. Current kernels'
+  `cifs_show_options` omits the CIFS password, so this mainly catches legacy mtab copies and
+  filesystems that print it.
+- **Readable `/var/log/audit/audit.log` while `pam_tty_audit` is enabled** (an active line
+  with `enable=`; comments and `disable=`-only lines do not count) — HIGH with
+  `log_passwd` (passwords typed at prompts are recorded), MEDIUM without it
+  (`pam_tty_audit(8)`: "By default, passwords are not logged").
+- **Other users' readable mail** (`/var/mail/<u>`, `/var/spool/mail/<u>`, deduplicated
+  through the symlink between them) — MEDIUM. A group-readable spool is reported only when
+  the group has another member that can log in: the stock `owner:mail 0660` layout, whose
+  only other group member is the `nologin` mail service account, is quiet.
+
 ## Severity
 
 | Finding | Severity |
@@ -234,3 +262,17 @@ systemctl cat <service>
 | `TestProcCmdlineKernelThreadSkipped` | Empty `cmdline` (kernel thread) → skipped |
 | `TestProcCmdlineDuplicateSecretReportedOnce` | Two processes sharing a secret → one finding |
 | `TestHostKeyReadableByRealGroupMemberFires` | Host key readable by a group with a real member → reported |
+| `TestKerberosKeytabWorldReadable` / `TestKerberosKeytab0600Quiet` | Readable keytab → HIGH; `0600` → quiet |
+| `TestKerberosKeytabWrongMagicIgnored` | `*.keytab` without the keytab version bytes → ignored |
+| `TestKerberosCcacheWorldReadable` / `TestKerberosCcacheIsHighNotCritical` | Readable ccache → HIGH, also for root |
+| `TestKerberosCcacheBadVersionIgnored` | `05 05` is not a ccache version → ignored |
+| `TestRhostsWildcardInertWithoutListener` | `+ +` with no rlogind/rshd → LOW, "inert" |
+| `TestRhostsWildcardRootCriticalWhenRshdListens` | root `.rhosts` `+ +` with TCP 514 listening → CRITICAL |
+| `TestRhostsWritableFileIgnoredByRuserok` | world-writable `.rhosts` (refused by `ruserok`) → not reported |
+| `TestRhostsNetgroupIsNotWildcard` / `TestHostsEquivNoWildcardQuiet` | `+@netgroup` / named hosts → quiet |
+| `TestCIFSPasswordInMounts` / `TestMtabSymlinkNotDoubleReported` | `password=` in `/proc/mounts` → HIGH, once |
+| `TestTTYAuditReadableLog` / `TestTTYAuditWithoutLogPasswdIsMedium` | readable audit log: HIGH with `log_passwd`, MEDIUM without |
+| `TestTTYAuditQuietWithoutPAM` / `TestTTYAuditCommentedOrDisableOnlyQuiet` | no active `enable=` line → quiet |
+| `TestMailSpoolWorldReadable` / `TestMailSpool0600Quiet` / `TestMailSpoolSymlinkedDirReportedOnce` | readable spool → MEDIUM once; `0600` → quiet |
+| `TestMailSpoolStock0660OwnerMailQuiet` | stock `0660 owner:mail`, only the nologin mail account in the group → quiet |
+| `TestMailSpool0660WithLoginMemberInMailGroupReported` | same spool with a login account in group mail → MEDIUM |

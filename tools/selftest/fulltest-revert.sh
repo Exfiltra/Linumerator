@@ -22,7 +22,18 @@ rm -f /var/log/st_t07.log /tmp/st_t07.tgz
 rm -f /etc/systemd/system/st_t08.service /etc/systemd/system/st_t08b.service
 systemctl daemon-reload 2>/dev/null || true
 rm -f /etc/ld.so.conf.d/st_t10.conf /etc/profile.d/st_t11.sh
-rm -f /etc/ssh/sshd_config.d/st_t18.conf
+rm -f /etc/ssh/sshd_config.d/st_t18.conf /etc/ssh/sshd_config.d/st_t23.conf
+# T-20 / ACL#7 / T-24 / T-27 planted files
+rm -f /etc/modprobe.d/st_t20.conf /etc/modprobe.d/st_acl.conf
+rm -f /etc/init.d/st_t24
+rm -f /etc/my.cnf.d/st_t27.cnf
+[ -e "$ROOT/.made_pg" ]    && rm -rf /etc/postgresql
+[ -e "$ROOT/.made_redis" ] && rm -rf /etc/redis
+[ -e "$ROOT/.made_mycnfd" ] && rmdir /etc/my.cnf.d 2>/dev/null
+# T-26 listening socket: kill the holder process (owned by root, not a test user) then
+# remove the socket and the tmux dir we created.
+[ -e "$ROOT/.t26pid" ] && kill "$(cat "$ROOT/.t26pid")" 2>/dev/null
+rm -f /tmp/tmux-0/default; rmdir /tmp/tmux-0 2>/dev/null
 # doas.conf: delete only if we created it; otherwise restore the ORIGINAL contents we
 # backed up (save_mode alone would restore the mode but leave the selftest's rules).
 if [ -e "$ROOT/.made_doas" ]; then rm -f /etc/doas.conf
@@ -74,11 +85,13 @@ for u in "$SUDOER" "$SUDOG" "$LOW" "$VIC" "$MEM"; do userdel -r "$u" 2>/dev/null
 
 # 9) snapshot what the drift check needs (saved originals + markers) BEFORE deleting
 # the scratch root, then remove scanner logs and the scratch root itself.
-exp_ptrace=""; exp_aslr=""; exp_ldso=""
+exp_ptrace=""; exp_aslr=""; exp_ldso=""; exp_dumpable=""; exp_symlinks=""
 if [ -f "$ORIG/vals" ]; then
   while read -r p val; do case "$p" in
     *ptrace_scope)        exp_ptrace=$val ;;
     *randomize_va_space)  exp_aslr=$val ;;
+    *suid_dumpable)       exp_dumpable=$val ;;
+    *protected_symlinks)  exp_symlinks=$val ;;
   esac; done < "$ORIG/vals"
 fi
 [ -f "$ORIG/modes" ] && exp_ldso=$(awk '$1=="/etc/ld.so.conf"{print $2}' "$ORIG/modes")
@@ -86,6 +99,8 @@ hostkey=$([ -e "$ROOT/.hostkey" ] && cat "$ROOT/.hostkey" || echo "")
 made_doas=$([ -e "$ROOT/.made_doas" ] && echo 1 || echo 0)
 made_sshd_confd=$([ -e "$ROOT/.made_sshd_confd" ] && echo 1 || echo 0)
 made_var_www=$([ -e "$ROOT/.made_var_www" ] && echo 1 || echo 0)
+made_pg=$([ -e "$ROOT/.made_pg" ] && echo 1 || echo 0)
+made_redis=$([ -e "$ROOT/.made_redis" ] && echo 1 || echo 0)
 
 rm -f /root/linumerator-report-*.log /tmp/linumerator-report-*.log /home/*/linumerator-report-*.log 2>/dev/null
 rm -rf "$ROOT"
@@ -105,7 +120,9 @@ done
 
 # planted drop-ins + files gone
 v="$(ls /etc/sudoers.d/st_* /etc/cron.d/st_* /etc/systemd/system/st_* /etc/profile.d/st_t11.sh \
-       /etc/ld.so.conf.d/st_t10.conf /etc/ssh/sshd_config.d/st_t18.conf \
+       /etc/ld.so.conf.d/st_t10.conf /etc/ssh/sshd_config.d/st_t18.conf /etc/ssh/sshd_config.d/st_t23.conf \
+       /etc/modprobe.d/st_t20.conf /etc/modprobe.d/st_acl.conf /etc/init.d/st_t24 /etc/my.cnf.d/st_t27.cnf \
+       /etc/postgresql/14/main/pg_hba.conf /etc/redis/redis.conf /tmp/tmux-0/default \
        /tmp/st_suidbash /usr/local/bin/st_ulbash /usr/local/bin/st_cap 2>/dev/null | tr '\n' ' ')"
 [ -z "$v" ] && note "planted files" "all absent" || fail "planted files" "$v"
 
@@ -143,6 +160,19 @@ else note "ptrace_scope" "${cur:-n/a}"; fi
 cur=$(cat /proc/sys/kernel/randomize_va_space 2>/dev/null)
 if [ -n "$exp_aslr" ]; then [ "$cur" = "$exp_aslr" ] && note "ASLR" "$cur (restored)" || fail "ASLR" "$cur != saved $exp_aslr"
 else note "ASLR" "${cur:-n/a}"; fi
+# extra T-21 sysctls restored from saved vals (suid_dumpable, protected_symlinks)
+cur=$(cat /proc/sys/fs/suid_dumpable 2>/dev/null)
+if [ -n "$exp_dumpable" ]; then [ "$cur" = "$exp_dumpable" ] && note "suid_dumpable" "$cur (restored)" || fail "suid_dumpable" "$cur != saved $exp_dumpable"
+else note "suid_dumpable" "${cur:-n/a}"; fi
+cur=$(cat /proc/sys/fs/protected_symlinks 2>/dev/null)
+if [ -n "$exp_symlinks" ]; then [ "$cur" = "$exp_symlinks" ] && note "protected_symlinks" "$cur (restored)" || fail "protected_symlinks" "$cur != saved $exp_symlinks"
+else note "protected_symlinks" "${cur:-n/a}"; fi
+
+# database config dirs we created must be gone
+[ "$made_pg" = 1 ]    && { [ -d /etc/postgresql ] && fail "/etc/postgresql" "dir we created remains" || note "/etc/postgresql" "removed"; }
+[ "$made_redis" = 1 ] && { [ -d /etc/redis ]      && fail "/etc/redis" "dir we created remains"      || note "/etc/redis" "removed"; }
+# T-26 socket + dir gone
+[ -S /tmp/tmux-0/default ] && fail "tmux socket" "still present" || note "tmux socket" "absent"
 
 # group memberships stripped
 for g in docker disk adm staff; do case "$(getent group "$g" 2>/dev/null)" in *"$MEM"*) fail "group $g" "still has $MEM";; esac; done

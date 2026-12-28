@@ -165,3 +165,35 @@ func TestReachReadAudience(t *testing.T) {
 		t.Fatalf("0700 dir must block reads: %+v", r)
 	}
 }
+
+// TestReachNamedACLUser exercises the Audience.Users path (a POSIX ACL grant):
+// a named non-admin user is reported, admins/root are dropped, and the ACL note
+// is attached. Reachability still applies - a private parent directory the user
+// cannot search suppresses the grant.
+func TestReachNamedACLUser(t *testing.T) {
+	env := reachEnv(t)
+	env.Mkdir("/etc", 0o755).Write("/etc/sudoers", 0o640, "x")
+	tg := env.Target()
+
+	r, ok := tg.Reach("/etc/sudoers", probe.Audience{Users: []string{"bob", "admin", "root"}, ACL: true}, "root")
+	if !ok {
+		t.Fatal("named ACL user bob must be reported")
+	}
+	if !strings.Contains(r.Scope, "bob") || strings.Contains(r.Scope, "admin") || strings.Contains(r.Scope, "root") {
+		t.Fatalf("scope must name bob only (admin/root dropped): %q", r.Scope)
+	}
+	if !strings.Contains(r.Limit, "POSIX ACL") {
+		t.Fatalf("evidence must note the ACL grant: %q", r.Limit)
+	}
+}
+
+func TestReachNamedACLUserBlockedByPrivateParent(t *testing.T) {
+	env := reachEnv(t)
+	// /priv is 0700 root:root - bob cannot search it, so the ACL on the file is moot.
+	env.Mkdir("/priv", 0o700).Write("/priv/f", 0o640, "x")
+	tg := env.Target()
+
+	if _, ok := tg.Reach("/priv/f", probe.Audience{Users: []string{"bob"}, ACL: true}, "root"); ok {
+		t.Fatal("bob cannot reach a file inside a 0700 root directory; ACL grant must be suppressed")
+	}
+}

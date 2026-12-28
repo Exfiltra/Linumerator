@@ -32,9 +32,13 @@ import (
 // Audience names who the mode bits (and ownership) of a path let in, before
 // reachability is considered.
 type Audience struct {
-	World bool   // any user (the "other" bits)
-	Group string // members of this group; "" for none
-	Owner string // this (non-root) owner, who can chmod the path; "" for none
+	World bool     // any user (the "other" bits)
+	Group string   // members of this group; "" for none
+	Owner string   // this (non-root) owner, who can chmod the path; "" for none
+	Users []string // specific named accounts (e.g. from a POSIX ACL on the path)
+	// ACL is set when Users (or Group) come from a POSIX ACL rather than the mode
+	// bits, so the evidence can say so - a named-user ACL grant is invisible in ls.
+	ACL bool
 }
 
 // Reached is an Audience after reachability. Scope is the human-readable actor
@@ -230,11 +234,17 @@ func (t Target) dirLimits(absolute string) []dirLimit {
 // from the local files, a directory the scanner cannot stat) the audience is kept
 // as the mode bits name it, so an unknown never hides a finding.
 func (t Target) Reach(absolute string, a Audience, victim string) (Reached, bool) {
-	if !a.World && a.Group == "" && a.Owner == "" {
+	if !a.World && a.Group == "" && a.Owner == "" && len(a.Users) == 0 {
 		return Reached{}, false
 	}
 	limits := t.dirLimits(absolute)
 	if len(limits) == 0 {
+		// Every directory on the way is searchable by all. Mode-based audiences
+		// keep their unnarrowed wording; named ACL users must still be filtered of
+		// admin/root/victim, which reachUnlimited does.
+		if r, ok := t.reachUnlimited(a, victim); ok {
+			return r, true
+		}
 		return unnarrowed(a), true
 	}
 
@@ -246,14 +256,7 @@ func (t Target) Reach(absolute string, a Audience, victim string) (Reached, bool
 		return unnarrowed(a), true
 	}
 
-	drop := t.AdminUsers()
-	for _, acct := range t.Accounts() {
-		if acct.UID == 0 {
-			drop[acct.Name] = true
-		}
-	}
-	drop["root"] = true
-	drop[victim] = true
+	drop := t.dropSet(victim)
 	filter := func(s userSet) []string {
 		var out []string
 		for n := range s.users {
@@ -290,10 +293,68 @@ func (t Target) Reach(absolute string, a Audience, victim string) (Reached, bool
 			return Reached{Scope: userList(users), Limit: limit}, true
 		}
 	}
+	if len(a.Users) > 0 {
+		if users := filter(someUsers(a.Users...).intersect(gate)); len(users) > 0 {
+			return Reached{Scope: userList(users), Limit: aclNote(a, limit)}, true
+		}
+	}
 	if a.Owner != "" && gate.users[a.Owner] && !drop[a.Owner] {
 		return Reached{Scope: "its owner " + a.Owner, OwnerOnly: true}, true
 	}
 	return Reached{}, false
+}
+
+// reachUnlimited resolves the named-ACL-user audience when no directory on the
+// way restricts search (gate is everyone). It still drops admin, root and the
+// victim. Mode-based audiences (World, Group, Owner) are left to unnarrowed,
+// which keeps their established wording, so this returns ok=false for them.
+func (t Target) reachUnlimited(a Audience, victim string) (Reached, bool) {
+	if a.World || a.Group != "" || len(a.Users) == 0 {
+		return Reached{}, false
+	}
+	drop := t.dropSet(victim)
+	var users []string
+	for _, u := range a.Users {
+		if !drop[u] {
+			users = append(users, u)
+		}
+	}
+	if len(users) == 0 {
+		return Reached{}, false
+	}
+	sort.Strings(users)
+	return Reached{Scope: userList(users), Limit: aclNote(a, "")}, true
+}
+
+// dropSet is the set of accounts a narrowed audience never names: every admin-group
+// member, every uid 0 account, root, and the victim. They either already hold the
+// victim's privileges or are the victim.
+func (t Target) dropSet(victim string) map[string]bool {
+	drop := t.AdminUsers()
+	for _, acct := range t.Accounts() {
+		if acct.UID == 0 {
+			drop[acct.Name] = true
+		}
+	}
+	drop["root"] = true
+	drop[victim] = true
+	return drop
+}
+
+// aclNoteText explains that a writer was found through a POSIX ACL, which ls does
+// not reveal - essential context for an auditor reproducing the finding.
+const aclNoteText = "granted by a named POSIX ACL entry the mode bits do not show"
+
+// aclNote appends the ACL explanation to a reachability limit when the audience
+// came from an ACL, so the evidence states how the access was granted.
+func aclNote(a Audience, limit string) string {
+	if !a.ACL {
+		return limit
+	}
+	if limit == "" {
+		return aclNoteText
+	}
+	return limit + "; " + aclNoteText
 }
 
 // unnarrowed renders an audience exactly as the mode bits name it.
@@ -305,6 +366,8 @@ func unnarrowed(a Audience) Reached {
 		return Reached{Scope: "members of group " + a.Group}
 	case a.World:
 		return Reached{Scope: "any user on the system"}
+	case len(a.Users) > 0:
+		return Reached{Scope: userList(a.Users), Limit: aclNote(a, "")}
 	default:
 		return Reached{Scope: "its owner " + a.Owner, OwnerOnly: true}
 	}

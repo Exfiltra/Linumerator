@@ -8,15 +8,19 @@
 //
 //	T-01..T-03  sudo policy      (rules, LD_PRELOAD, token hijack)
 //	T-04..T-06  setuid & caps    (exploitable suid, planted suid, capabilities)
-//	T-07..T-08  scheduled exec   (cron, systemd)
+//	T-07..T-08  scheduled exec   (cron, systemd units & ELF RPATH/RUNPATH)
 //	T-09..T-11  writable files   (account DBs, ld.so.preload, login profiles)
-//	T-12..T-13  remote/container (docker, NFS)
+//	T-12..T-13  remote/container (Docker/Podman/containerd/CRI-O/privileged container, NFS)
 //	T-15        privileged groups (lxd/lxc, disk, adm, shadow, video)
 //	T-16..T-17  escalation config (writable PATH dirs, doas)
 //	T-18        credential hygiene (histories, SSH keys, credential & config stores, process cmdlines)
 //	T-20        writable critical root configuration
 //	T-21        system security configuration (kernel sysctls, ASLR, MAC, login.defs)
 //	T-23        sshd configuration
+//	T-24        SysV / inetd     (writable init.d scripts, inetd/xinetd config & server binaries)
+//	T-25        process programs (writable binaries & interpreter scripts of running processes)
+//	T-26        session sockets  (connectable tmux server sockets)
+//	T-27        database trust   (passwordless PostgreSQL/Redis/MySQL)
 //
 // Retired IDs are not reused: T-14 (ASLR) and T-22 (mount/MAC/login.defs) were
 // folded into T-21; T-19 was withdrawn.
@@ -27,6 +31,7 @@ import (
 	capabilitiespkg "linumerator/checks/pkg/capabilities"
 	"linumerator/checks/pkg/credexposure"
 	crontabpkg "linumerator/checks/pkg/crontab"
+	"linumerator/checks/pkg/dbconfig"
 	"linumerator/checks/pkg/doasconf"
 	"linumerator/checks/pkg/docker"
 	"linumerator/checks/pkg/dynamicloader"
@@ -34,6 +39,8 @@ import (
 	"linumerator/checks/pkg/loginprofiles"
 	"linumerator/checks/pkg/nfsexports"
 	"linumerator/checks/pkg/pathdirs"
+	"linumerator/checks/pkg/procprograms"
+	"linumerator/checks/pkg/sessionsockets"
 	"linumerator/checks/pkg/sshdconfig"
 	"linumerator/checks/pkg/sudorules"
 	"linumerator/checks/pkg/sudotoken"
@@ -41,6 +48,7 @@ import (
 	"linumerator/checks/pkg/suidscope"
 	"linumerator/checks/pkg/sysconfig"
 	"linumerator/checks/pkg/systemctlservices"
+	"linumerator/checks/pkg/sysvinit"
 	"linumerator/checks/pkg/writableconfigs"
 )
 
@@ -102,7 +110,7 @@ var registry = []Entry{
 	},
 	{
 		ID: "T-08", Ref: "T1543.002",
-		Name: "Writable systemctl service files",
+		Name: "Writable systemd service files, targets, and ELF RPATH/RUNPATH",
 		Doc:  "T-08-writable-systemd-services.md",
 		Run:  systemctlservices.Check,
 	},
@@ -128,7 +136,7 @@ var registry = []Entry{
 	// --- remote / container -----------------------------------------------
 	{
 		ID: "T-12", Ref: "TA0004",
-		Name: "Docker privilege escalation",
+		Name: "Container runtime privilege escalation (Docker, Podman, containerd, CRI-O, privileged container)",
 		Doc:  "T-12-docker-privilege-escalation.md",
 		Run:  docker.Check,
 	},
@@ -184,5 +192,33 @@ var registry = []Entry{
 		Name: "SSH daemon configuration and writable sshd config files",
 		Doc:  "T-23-sshd-configuration.md",
 		Run:  sshdconfig.Check,
+	},
+	// --- SysV / inetd service execution -----------------------------------
+	{
+		ID: "T-24", Ref: "T1037",
+		Name: "Writable SysV init scripts and inetd/xinetd configuration and server binaries",
+		Doc:  "T-24-sysv-inetd-services.md",
+		Run:  sysvinit.Check,
+	},
+	// --- running process executables & scripts ----------------------------
+	{
+		ID: "T-25", Ref: "T1574",
+		Name: "Writable binaries and interpreter scripts of running processes",
+		Doc:  "T-25-running-process-programs.md",
+		Run:  procprograms.Check,
+	},
+	// --- session / agent sockets ------------------------------------------
+	{
+		ID: "T-26", Ref: "T1563",
+		Name: "Connectable tmux session sockets",
+		Doc:  "T-26-session-sockets.md",
+		Run:  sessionsockets.Check,
+	},
+	// --- passwordless local databases -------------------------------------
+	{
+		ID: "T-27", Ref: "T1552.001",
+		Name: "Local databases accepting passwordless connections (PostgreSQL trust, Redis, MySQL)",
+		Doc:  "T-27-database-trust.md",
+		Run:  dbconfig.Check,
 	},
 }

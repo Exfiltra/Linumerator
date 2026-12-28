@@ -142,6 +142,19 @@ func (t Target) Stat(absolute string) (Permission, error) {
 	return perm, nil
 }
 
+// IsSymlink reports whether the final path component is itself a symbolic link,
+// without following it (unlike Stat). It is used to tell a real binary from an
+// alias that is only a symlink to it (e.g. rbash -> bash, sh -> bash), so a
+// renamed-copy match is attributed to the real program, not the alias. A path
+// that is absent or cannot be lstatted is reported as not a symlink.
+func (t Target) IsSymlink(absolute string) bool {
+	fi, err := os.Lstat(t.Path(absolute))
+	if err != nil {
+		return false
+	}
+	return fi.Mode()&os.ModeSymlink != 0
+}
+
 // StatFile probes a path that must also be a regular file. Missing paths,
 // directories and non-regular files (devices, sockets, pipes - and symlinks that
 // resolve to them, such as a service masked to /dev/null) are reported as
@@ -299,7 +312,17 @@ func (t Target) WritersReach(perm Permission, victim string) (Reached, bool) {
 	if t.MountOf(perm.Path).ReadOnly() {
 		return Reached{}, false // a read-only mount cannot be written, whatever the mode
 	}
-	groupWrites := perm.GroupWritable() && perm.Group != "root" && perm.Group != victim
+
+	// A POSIX ACL on the file can grant write to a named user or group that the
+	// mode bits do not show, and (when present) makes the group mode bits the mask
+	// rather than the owning group's own permission. aclWriters resolves both.
+	aclUsers, aclGroups, aclGroupWrite, hasACL := t.aclWriters(perm)
+
+	groupBit := perm.GroupWritable()
+	if hasACL {
+		groupBit = aclGroupWrite // the owning group's TRUE effective write under the ACL
+	}
+	groupWrites := groupBit && perm.Group != "root" && perm.Group != victim
 	if groupWrites {
 		if confers, known := t.GroupConfersAccess(perm.Group, victim); known && !confers {
 			groupWrites = false // admin group, or a group with no non-root members
@@ -313,10 +336,38 @@ func (t Target) WritersReach(perm Permission, victim string) (Reached, bool) {
 	}
 	ownerWrites := perm.Owner != "" && perm.Owner != "root" && perm.Owner != victim
 
-	// Group and world writers first; the owner is the writer only when nobody else
-	// is, matching writerScope ("its owner X" means "only its owner").
-	if worldWrites || groupWrites {
-		a := Audience{World: worldWrites}
+	// Named ACL writers: the specific users granted write, plus the members of any
+	// group granted write through the ACL. Reach drops admin/root/victim and checks
+	// each can traverse to the path, exactly as for the mode-based audiences.
+	// Root, admin-group members and the victim are dropped here, before Reach, so
+	// that no path (including the unknown-gate fallback, which lists the audience
+	// unfiltered) can name them as writers.
+	var namedUsers []string
+	drop := t.dropSet(victim)
+	seen := map[string]bool{}
+	addNamed := func(u string) {
+		if u != "" && !drop[u] && !seen[u] {
+			seen[u] = true
+			namedUsers = append(namedUsers, u)
+		}
+	}
+	for _, u := range aclUsers {
+		addNamed(u)
+	}
+	for _, g := range aclGroups {
+		if g == "root" || g == victim || AdminGroups[g] {
+			continue
+		}
+		for _, u := range t.GroupMembers(g) {
+			addNamed(u)
+		}
+	}
+
+	// Group and world writers first; then named ACL writers; the owner is the
+	// writer only when nobody else is, matching writerScope ("its owner X" means
+	// "only its owner").
+	if worldWrites || groupWrites || len(namedUsers) > 0 {
+		a := Audience{World: worldWrites, Users: namedUsers, ACL: len(namedUsers) > 0}
 		if groupWrites {
 			a.Group = perm.GroupNameOrDefault()
 		}

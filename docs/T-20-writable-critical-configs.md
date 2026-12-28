@@ -89,9 +89,10 @@ trigger.
   non-root-owned file. A file planted in a writable drop-in directory is
   attacker-owned, which both refuse. So these are not root paths and are
   suppressed (`configFile.trust`, `configDir.trust`). Verified on Ubuntu, CentOS,
-  Kali and AlmaLinux. **Known limit:** a named-user POSIX ACL granting write on a
-  root:root sudoers file *is* honoured by sudo, but `probe` does not decode
-  file ACLs, so that one case is not flagged.
+  Kali and AlmaLinux. **POSIX ACL exception (CHANGE-20):** a named-user POSIX ACL
+  granting write on a `root:root` sudoers file *is* honoured by `sudo` (which
+  checks `st_mode` only), and `probe` now decodes `system.posix_acl_access` on
+  target files (`checks/probe/acl.go`), so that case is flagged as a root path.
 - A file finding whose directory was already reported for the same audience.
 - `capability.conf` grants when no PAM stack loads `pam_cap.so`; grants to
   `root`, admin users, or UID 0 accounts; `none`; bounding-set drops

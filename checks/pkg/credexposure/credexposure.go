@@ -1,7 +1,12 @@
 // Package credexposure implements check T-18: exposed credentials in shell/REPL
 // histories, SSH keys and authorized_keys, credential stores (/etc/fstab,
-// .netrc, .pgpass, .my.cnf, .git-credentials, cloud/container configs), and
-// world-readable service/app configs (systemd Environment=, .env, tfstate).
+// .netrc, .pgpass, .my.cnf, .git-credentials, cloud/container configs),
+// world-readable service/app configs (systemd Environment=, .env, tfstate),
+// secrets on other users' process command lines (proccmdline.go), and the
+// high-value, directly-usable artifacts of gap item G-9 (highvalue.go): readable
+// Kerberos keytabs and credential caches, "+" wildcard trust in .rhosts /
+// hosts.equiv, CIFS passwords in the mount table, a readable audit log under
+// pam_tty_audit, and other users' readable mail.
 //
 // Documentation: docs/T-18-exposed-credentials.md
 //
@@ -52,8 +57,9 @@ func scan(t probe.Target) (bool, string) {
 	findings = append(findings, scanStores(t, homes)...)
 	findings = append(findings, scanAppConfigs(t)...)
 	findings = append(findings, scanProcCmdlines(t)...)
+	findings = append(findings, scanHighValue(t, homes)...)
 
-	return probe.Verdict(t.Report(findings))
+	return probe.Verdict(t.Report(probe.Dedupe(findings)))
 }
 
 // accountHome pairs an account name with its home directory on the target.

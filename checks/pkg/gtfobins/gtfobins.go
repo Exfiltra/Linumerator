@@ -16,6 +16,7 @@ package gtfobins
 
 import (
 	"path"
+	"sort"
 	"strings"
 
 	"linumerator/checks/probe"
@@ -37,13 +38,16 @@ func Exploitable(cmd string) bool {
 	return len(sudoCaps[n]) > 0 || len(suidCaps[n]) > 0
 }
 
-// SuidNames returns every program name with a known setuid break-out. T-04 uses it
+// SuidNames returns every program name with a known setuid break-out, sorted so
+// callers see a stable order (Go map iteration is randomised, which otherwise
+// makes a renamed-copy attribution non-deterministic across runs). T-04 uses it
 // to recognise a renamed setuid copy of any of them by content.
 func SuidNames() []string {
 	out := make([]string, 0, len(suidCaps))
 	for n := range suidCaps {
 		out = append(out, n)
 	}
+	sort.Strings(out)
 	return out
 }
 

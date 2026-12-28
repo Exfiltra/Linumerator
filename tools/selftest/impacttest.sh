@@ -1374,41 +1374,49 @@ if want T-15; then
   record_result T-15 "T-15d staff group" "$s" "$i" "$n"
 fi
 
-# --- T-17b writable /etc/doas.conf -------------------------------------------
+# --- T-17b neg: writable /etc/doas.conf (CHANGE-18: opendoas rejects 0666) ---
 if want T-17; then
-  printf '# stimp_t17b\n' > /etc/doas.conf
+  printf 'permit nopass %s as root\n' "$U_LOW" > /etc/doas.conf
   chmod 0666 /etc/doas.conf
   sc="$(run_scan root phaseB_t17b)"
   s=FAIL; i=SKIP; n=""
-  scan_has "$sc" T-17 "/etc/doas\.conf is writable" && s=PASS || n="scan missing writable doas.conf"
+  if scan_lacks "$sc" T-17 "/etc/doas\.conf is writable" && scan_lacks "$sc" T-17 "permit nopass"; then
+    s=PASS
+  else
+    n="scan flagged untrusted 0666 doas.conf or its rules"
+  fi
   if command -v doas >/dev/null; then
     as_user "$U_LOW" "echo 'permit nopass $U_LOW as root' >> /etc/doas.conf" 2>/dev/null || true
     out="$(as_user "$U_LOW" "doas -n '$ID_BIN' -u" 2>/dev/null || true)"
-    if [ "$out" = "0" ]; then i=PASS; else i=FAIL; n="${n:+$n; }opendoas rejected 0666 doas.conf (real impact mismatch)"; fi
+    if [ "$out" != "0" ]; then i=PASS; n="${n:-opendoas rejected 0666 doas.conf; correctly suppressed}"; else i=FAIL; n="${n:+$n; }opendoas unexpectedly accepted 0666 doas.conf"; fi
   else
     n="${n:+$n; }doas binary not installed"
   fi
   restore_file /etc/doas.conf doas_conf
-  record_result T-17 "T-17b writable doas.conf" "$s" "$i" "$n"
+  record_result T-17 "T-17b neg 0666 doas.conf" "$s" "$i" "$n"
 fi
 
 # --- T-20 writable critical root configs -------------------------------------
 if want T-20; then
   mkdir -p "$ROOT/t20"; chmod 0755 "$ROOT/t20"
 
-  # T-20a: writable /etc/sudoers.d/stimp_t20 (note: sudo itself refuses world-writable files!)
+  # T-20a: negative control — world-writable /etc/sudoers.d/stimp_t20 (CHANGE-18: sudo refuses 0666)
   chmod 0755 /etc/sudoers.d
-  printf '# stimp_t20a\n' > /etc/sudoers.d/stimp_t20
+  printf '%s ALL=(root) NOPASSWD: %s\n' "$U_LOW" "$ID_BIN" > /etc/sudoers.d/stimp_t20
   chmod 0666 /etc/sudoers.d/stimp_t20
   sc="$(run_scan root phaseB_t20a)"
   s=FAIL; i=FAIL; n=""
-  scan_has "$sc" T-20 "stimp_t20 is writable" && s=PASS || n="scan missing writable sudoers.d drop-in"
+  if scan_lacks "$sc" T-20 "stimp_t20" && scan_lacks "$sc" T-01 "user $U_LOW may run"; then
+    s=PASS
+  else
+    n="scan flagged untrusted 0666 sudoers.d drop-in or its rule"
+  fi
   as_user "$U_LOW" "echo '$U_LOW ALL=(root) NOPASSWD: $ID_BIN' >> /etc/sudoers.d/stimp_t20" 2>/dev/null || true
   out="$(as_user "$U_LOW" "sudo -n '$ID_BIN' -u" 2>/dev/null || true)"
-  if [ "$out" = "0" ]; then i=PASS; else n="${n:+$n; }sudo refused 0666 drop-in (expected sudo hardening behavior — impact mismatch!)"; fi
+  if [ "$out" != "0" ]; then i=PASS; n="${n:-sudo refused 0666 drop-in; correctly suppressed}"; else n="${n:+$n; }sudo unexpectedly accepted 0666 drop-in"; fi
   rm -f /etc/sudoers.d/stimp_t20
   restore_mode /etc/sudoers.d
-  record_result T-20 "T-20a writable sudoers.d" "$s" "$i" "$n"
+  record_result T-20 "T-20a neg 0666 sudoers.d" "$s" "$i" "$n"
 
   # T-20b: writable PAM file + pam_exec helper
   printf '#!/bin/sh\nid -u > %s/t20b\n' "$MARKERS" > "$ROOT/t20/pam_helper.sh"

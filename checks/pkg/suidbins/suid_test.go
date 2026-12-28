@@ -54,6 +54,54 @@ func TestRenamedSetuidShellIsReportedByContent(t *testing.T) {
 	}
 }
 
+func TestRenamedCopyAttributedToRealBinaryNotSymlinkAlias(t *testing.T) {
+	// rbash and sh are shipped as symlinks to bash (rbash -> bash always; sh -> bash
+	// on RHEL). Because Stat follows symlinks, all three index with bash's content, so
+	// a renamed setuid copy of bash could be attributed to any of them in random map
+	// order - and sh's setuid template omits -p, printing a command that does not work
+	// (a renamed bash whose argv[0] is not sh drops euid without -p). The copy must be
+	// attributed to the real binary, bash, and the command must carry -p.
+	const bashBytes = "\x7fELF-fake-bash-interpreter-bytes-v1\n"
+	for i := 0; i < 10; i++ { // repeat: the old bug surfaced only on some map orders
+		env := newEnv(t).
+			Write("/bin/bash", 0o755, bashBytes). // the real interpreter
+			Symlink("bash", "/bin/rbash").        // alias -> bash
+			Symlink("bash", "/bin/sh").           // alias -> bash (RHEL layout)
+			Write("/opt/lab/evilbin", setuid, bashBytes)
+
+		ex, reason := scan(env.Target())
+		if !ex || !strings.Contains(reason, "/opt/lab/evilbin") {
+			t.Fatalf("renamed setuid bash copy missed: %v %q", ex, reason)
+		}
+		if !strings.Contains(reason, "copy of bash") {
+			t.Fatalf("copy must be attributed to the real binary bash, not an alias: %q", reason)
+		}
+		if strings.Contains(reason, "copy of rbash") || strings.Contains(reason, "copy of sh") {
+			t.Fatalf("copy attributed to a symlink alias: %q", reason)
+		}
+		if !strings.Contains(reason, "/opt/lab/evilbin -p") {
+			t.Fatalf("setuid shell command must carry -p to preserve euid: %q", reason)
+		}
+	}
+}
+
+func TestAliasOnlyGtfobinsNameStillMatched(t *testing.T) {
+	// A GTFOBins name present only as a symlink to a non-GTFOBins real binary
+	// (vim -> vim.basic) must still catch a renamed copy of that content: the fix
+	// prefers the real binary but falls back to an alias when no non-symlink
+	// candidate carries the content, so coverage is never lost.
+	const vimBytes = "\x7fELF-fake-vim-editor-bytes-v1\n"
+	env := newEnv(t).
+		Write("/usr/bin/vim.basic", 0o755, vimBytes). // real binary, not a GTFOBins name
+		Symlink("vim.basic", "/usr/bin/vim").         // GTFOBins name, only a symlink
+		Write("/opt/lab/editor", setuid, vimBytes)    // renamed setuid copy
+
+	ex, reason := scan(env.Target())
+	if !ex || !strings.Contains(reason, "/opt/lab/editor") || !strings.Contains(reason, "copy of vim") {
+		t.Fatalf("renamed copy of an alias-only binary missed: %v %q", ex, reason)
+	}
+}
+
 func TestRenamedSetuidShellUserOwnedGainsThatUser(t *testing.T) {
 	const bashBytes = "\x7fELF-fake-bash-interpreter-bytes-v1\n"
 	env := newEnv(t).
