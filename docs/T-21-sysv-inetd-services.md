@@ -1,4 +1,4 @@
-# T-24 — Writable SysV init scripts and inetd/xinetd configuration and server binaries
+# T-21 — Writable SysV init scripts, inetd/xinetd configuration and server binaries, and Postfix pipe transports
 
 ATT&CK: T1037 (Boot or Logon Initialization Scripts), T1543 (Create or Modify System
 Process). Package: `checks/pkg/sysvinit`.
@@ -65,8 +65,7 @@ T-08 (native units) and T-11 (rc.local) do not cover:
        survive.
    - A drop-in directory that nothing includes is never read. With a readable `xinetd.conf`
      that has no `includedir /etc/xinetd.d`, nothing under `/etc/xinetd.d` is reported: not a
-     writable drop-in, not a writable directory, not a writable drop-in server (S-08,
-     `docs/reviews/REVIEW-impacttest-ext.md`). A non-stock `includedir` (e.g.
+     writable drop-in, not a writable directory, not a writable drop-in server. A non-stock `includedir` (e.g.
      `/srv/xinetd.local`) is followed.
    - `includedir` reads only regular files and skips names containing a dot or ending in a
      tilde (xinetd.conf(5): "excluding files with names containing a dot ('.') or ending with
@@ -90,24 +89,102 @@ T-08 (native units) and T-11 (rc.local) do not cover:
      shell option values (`-o`/`-O`, `--rcfile`) are skipped — but these shell-only rules do
      not apply to `python -O` and the like, so a real script after them is still found.
    - Disabled (`disable = yes`), `internal` services, and non-absolute server paths are skipped.
-   - **Kernel pseudo-paths are never a target** (`viaProcFS`, S-01): `/proc/*`, `/dev/fd/*`,
+   - **Kernel pseudo-paths are never a target** (`viaProcFS`): `/proc/*`, `/dev/fd/*`,
      `/dev/stdin`, `/dev/stdout` and `/dev/stderr`. A path that reaches `/proc` through a
      symlink (e.g. `/run/x -> /proc/self/fd`) is caught too, because symlinks are walked
      component by component. A line such as
      `9998 stream tcp nowait root /bin/sh sh /dev/stdin` makes the child read its script from
      the socket; stat-ing `/dev/stdin` from the scanner describes the *scanner's* own stdin
-     (or report log for `/dev/fd/3`). Verified live before the fix: a low-privilege scan run
-     with stdin redirected from its own file reported `/dev/stdin is owned by vagD1 ... -> root`.
+     (or report log for `/dev/fd/3`), not the service's — confirmed live: under a low-privilege
+     scan with stdin redirected from its own file, `/dev/stdin` resolves to `vagD1 ... -> root`,
+     the scanner's identity, which is why these pseudo-paths are skipped.
+
+5. **Writable scripts run by Postfix `master.cf` `pipe` transports** (`postfix.go`). A
+   `pipe` service runs its `argv=` command on mail delivery with the rights of its `user=`
+   attribute:
+
+   ```
+   dfilt     unix  -       n       n       -       -       pipe
+     flags=Rq user=filter argv=/etc/postfix/disclaimer -f ${sender} -- ${recipient}
+   ```
+
+   If the `argv` program (or the directory holding it) is writable by someone other than
+   that user, that someone runs code as the user. On HTB Postfish `/etc/postfix/disclaimer`
+   was group-writable and ran as `user=filter`. The check (`scanPostfix`):
+   - Parses `master.cf` with Postfix's own rules (`logicalLines`): a physical line that
+     begins with whitespace **continues** the previous logical line (so `argv=` may span
+     several lines), and a blank line or one whose first non-blank character is `#` is
+     dropped. Each logical line is `name type private unpriv chroot wakeup maxproc command
+     [args...]`; only `command == pipe` is considered.
+   - `pipeUserAndArgv` extracts `user=<u>` (handling `user=u:group`) and the `argv=` vector
+     (which, per pipe(8), must be the last attribute, so its value and every following token
+     form the command). The program is `argv[0]`; an interpreter program (`/bin/sh
+     /path/script`) is followed to its script via `resolveServerTargets`. Postfix macros
+     (`${recipient}`) and non-absolute tokens are skipped.
+   - **`user=root` is skipped.** Postfix refuses it for pipe (verified live on CentOS: the
+     delivery failed `fatal: user= command-line attribute specifies root privileges`), so a
+     root pipe is never a path. A numeric `user=` is resolved (`resolveUser`) so a service
+     user's own script is not reported against them.
+   - The script (and, via `ReplaceableFor`, its directory) is checked with `WritableFor`
+     against the resolved user, exactly as the inetd/xinetd server targets are.
+   - **Reference gating (`postfixReferences`).** A pipe service only runs when something
+     routes mail to it, so it is reported at the computed severity only when its name is
+     referenced by `content_filter`, a `*_transport` parameter, a `transport_maps` flat-file
+     entry (in `main.cf`), or a `-o content_filter=`/`-o *_transport=` override (in
+     `master.cf`); otherwise it is reported **LOW** (defined but not referenced). Missing an
+     obscure routing path only lowers a finding, never hides it.
+   - **Inert gating.** Even when referenced, the finding is **LOW** unless Postfix is running
+     (`postfixRunning`, matched by the `postfix/.../master` command line) or enabled
+     (`postfixEnabled`, the `*.wants/postfix.service` symlink).
+
+   On CentOS Stream 10 with SELinux Enforcing the pipe child runs in the confined
+   `postfix_pipe_t` domain, which limits its filesystem writes; the UID escalation itself
+   still happens (verified: the script logged `uid=980 user=vsp_filter`). As elsewhere in
+   T-21 (inetd/xinetd), the MAC layer is not modelled by the check.
 
 inetd and xinetd read their configuration at start-up and on SIGHUP (inetd(8): "rereads its
 configuration file when it receives a hangup signal"; xinetd(8): SIGHUP "causes a hard
 reconfiguration"), not per connection. The effect therefore says the change applies after
 the next reload, restart or boot. When no `inetd`/`xinetd` process is running the
-configuration is inert and the finding is **LOW**.
+configuration is inert and the finding is **LOW**. Likewise a Postfix pipe transport is
+reported **LOW** when unreferenced or when Postfix is neither running nor enabled.
 
 Only a script or config writable by a non-root audience (`t.Writable` / `t.CanCreateIn`,
-with CHANGE-10 reachability and CHANGE-18 group suppression) is reported; the stock
+with reachability and group suppression) is reported; the stock
 `0755`/`0644 root:root` layouts stay quiet.
+
+## Not reported
+
+Each of these is described under "What it looks for"; this section collects them.
+
+- **Surfaces owned by other checks.** `rc.local` (T-11) and native systemd units (T-08).
+- **Init scripts the system will not run.** A script without the execute bit.
+- **xinetd configuration xinetd does not load:**
+  - anything, when the root configuration file is absent (xinetd exits at start-up);
+  - a drop-in directory that no loaded file includes, and every file in it;
+  - files in an included directory whose names contain a dot or end in `~`, and non-regular
+    files;
+  - services xinetd drops: an attribute line that does not parse, `disable` set to anything
+    but `no`, a missing `socket_type`/`wait`/`user`/`server`, a one-line `service x {`, or a
+    line inside a bad entry;
+  - services switched off by a `defaults` block's `disabled` list, or missing from its
+    `enabled` list.
+- **Server targets that are not a real program run for the service:** disabled and
+  `internal` services, non-absolute server paths, inetd's argv[0], interpreter inline code,
+  module or stdin (`-c`, `-e`, `-m`, shell `-s`), and kernel pseudo-paths (`/proc/*`,
+  `/dev/fd/*`, `/dev/stdin`, `/dev/stdout`, `/dev/stderr`).
+- **A service user's own binary or script** (a numeric `user` is resolved to the account
+  first).
+- **Postfix `pipe` transports with `user=root`.** Postfix refuses them, so they never run.
+  Postfix macros (`${recipient}`) and non-absolute tokens are not treated as programs.
+- **Files that only root, an admin group or an empty group can write, or that a
+  non-root user cannot reach**, including the stock `0755`/`0644 root:root` layouts.
+
+Reported, but only as **LOW**:
+- an init script shadowed by a native `<name>.service` (or a mask) on a systemd host;
+- writable inetd/xinetd configuration while no `inetd`/`xinetd` process is running;
+- a Postfix pipe transport that nothing routes mail to, or while Postfix is neither running
+  nor enabled.
 
 ## Severity
 | Condition | Severity |
@@ -116,6 +193,8 @@ with CHANGE-10 reachability and CHANGE-18 group suppression) is reported; the st
 | Writable init script shadowed by a native `<name>.service` | LOW |
 | Writable inetd/xinetd config, daemon running | computed: CRITICAL for a root service |
 | Writable inetd/xinetd config, daemon not running | LOW (inert) |
+| Writable Postfix pipe script, referenced + Postfix running/enabled | computed: HIGH for `user=filter` (CRITICAL would need root, which Postfix forbids) |
+| Writable Postfix pipe script, not referenced, or Postfix inert | LOW |
 
 ## Expected output
 
@@ -134,49 +213,46 @@ with CHANGE-10 reachability and CHANGE-18 group suppression) is reported; the st
       effect: add a command to an init script that systemd does not run: native unit /lib/systemd/system/ssh.service takes precedence, so it runs only if root invokes /etc/init.d/ssh directly
 ```
 
+### Positive — Postfix pipe transport script writable by another user (HIGH)
+```
+[!] /etc/postfix/disclaimer is owned by vsp_attacker, who can rewrite it (0755 vsp_attacker:vsp_attacker)
+      severity: HIGH
+      effect: is run by the Postfix pipe transport "vsp_filt" (master.cf) as vsp_filter on mail delivery
+      who:    its owner vsp_attacker -> vsp_filter
+      abuse:  restrict write access: chown root:root /etc/postfix/disclaimer && chmod go-w /etc/postfix/disclaimer (or remove it)
+      exploit:  echo 'cp /bin/bash /tmp/rb; chmod +s /tmp/rb' >> /etc/postfix/disclaimer   # then send mail routed to the "vsp_filt" transport to run it as vsp_filter
+```
+
+### Postfix pipe transport, inert (LOW)
+```
+[!] /etc/postfix/disclaimer is owned by vsp_attacker, who can rewrite it (0755 vsp_attacker:vsp_attacker)
+      severity: LOW
+      effect: is run by the Postfix pipe transport "vsp_filt" (master.cf) as vsp_filter on mail delivery - inert while Postfix is neither running nor enabled (it is neither)
+```
+
 ### Clean
 Stock `/etc/init.d` scripts (`0755 root:root`), no writable inetd/xinetd config → `false`.
-A host with no init.d/inetd/xinetd at all (CentOS Stream 10) → `false`.
+A host with no init.d/inetd/xinetd at all (CentOS Stream 10) → `false`. A stock `master.cf`
+(its `pipe` examples all commented out) → `false`.
 
 ## Confirm by hand
+
+The scanner prints a per-finding `confirm:` line: `namei -l <path>`, which lists the mode and
+owner of every component on the way to the target — confirming its writability and the
+searchability of each parent directory (reachability) in one command.
+
 ```sh
 ls -l /etc/init.d/ /etc/xinetd.d/ /etc/inetd.conf 2>/dev/null
 systemctl cat <name>          # SourcePath=/etc/init.d/<name> means the SysV wrap is in use
 ls /etc/rc?.d/ | grep <name>  # an S?? link means it starts at boot
 pgrep -x inetd; pgrep -x xinetd
+postconf -M | grep pipe       # Postfix pipe services; -o content_filter / *_transport reference them
+postconf content_filter transport_maps
 ```
 
 ## Fix
 Restore `root:root` ownership and `0755` (scripts) / `0644` (config) permissions; remove
 world/group write. Prefer native systemd units over SysV scripts where possible.
-
-## VM verification
-- 2026-12-26, Ubuntu 16.04: the generated `/run/systemd/generator.late/apparmor.service`
-  carries `SourcePath=/etc/init.d/apparmor` and `ExecStart=/etc/init.d/apparmor start`; a
-  `0777 /etc/init.d/vtest` was reported CRITICAL. CentOS Stream 10 has no `/etc/init.d`.
-- 2026-12-27 (`docs/reviews/VERIFICATION-pending-items-2026-12-27.md`, C1): an unprivileged
-  user rewrote a `0777` LSB script with no native unit; `systemctl start` ran the payload as
-  uid 0. Writable xinetd drop-in with `user = root` reported CRITICAL (xinetd not installed:
-  config-only).
-- 2026-12-27, Ubuntu 16.04 (live verification of the refinements above):
-  - **Native-unit precedence:** `0777 /etc/init.d/pv_shadow` shadowed by a native
-    `/etc/systemd/system/pv_shadow.service` — `systemd-sysv-generator` skipped it
-    (`/run/systemd/generator.late/pv_shadow.service` absent), `systemctl start pv_shadow`
-    ran the native unit, and T-24 reported **LOW** (`native unit ... takes precedence`).
-  - **Boot S-link vs no S-link:** `0777 /etc/init.d/pv_boot` with `/etc/rc2.d/S99pv_boot`
-    generated `/run/systemd/generator.late/multi-user.target.wants/pv_boot.service` and
-    reported **CRITICAL** (`at boot (S-link in /etc/rcN.d)`). `0777 /etc/init.d/pv_noboot`
-    without an S-link had no `multi-user.target.wants` link and reported **CRITICAL**
-    (`no /etc/rcN.d S-link, so not at boot`).
-  - **xinetd/inetd inert vs running, ignored names, `user` matching:** with no daemon
-    running, `0666 /etc/inetd.conf`, `0666 /etc/xinetd.d/pv_xin` (`user = root`), and
-    `0666 /etc/xinetd.d/pv_sub` (`user = rootless`, described as `configured user`, not
-    `root`) all reported **LOW** (`inert`); `pv_xin.rpmsave` and `pv_xin~` were skipped.
-    With a running process (`comm=xinetd`), `pv_xin` and `pv_sub` elevated to **CRITICAL**
-    with the reload/restart/boot wording.
-  - All compiled `sysvinit` unit tests (`pkg_sysvinit.test`) passed as root on both Ubuntu
-    16.04 and CentOS Stream 10; `fulltest.sh` → scan → `fulltest-revert.sh` on Ubuntu 16.04
-    reported `/etc/init.d/st_t24` **CRITICAL** (`not at boot`) and restored **ZERO DRIFT**.
 
 ## Tests
 `sysvinit_test.go`:
@@ -204,7 +280,7 @@ world/group write. Prefer native systemd units over SysV scripts where possible.
 | `TestInetdAbsoluteArgv0NotTakenAsScript` | absolute argv[0] decoy not treated as the script → quiet |
 | `TestShellOnlyOptionsDoNotAffectPython` | `python3 -O script.py` → script still found |
 | `TestShellStdinScriptNotReported` | `sh -s /path` positional argument → quiet |
-| `TestXinetdDropInsNotIncludedAreQuiet` | S-08: readable `xinetd.conf` without `includedir` → `0666` drop-in, `0777` `/etc/xinetd.d`, writable drop-in server all quiet |
+| `TestXinetdDropInsNotIncludedAreQuiet` | readable `xinetd.conf` without `includedir` → `0666` drop-in, `0777` `/etc/xinetd.d`, writable drop-in server all quiet |
 | `TestXinetdIncludedirInsideBlockIgnored` | `includedir` inside a `defaults {}` block is not a directive → quiet |
 | `TestXinetdIncludedirDropInsReported` | `includedir /etc/xinetd.d/` and non-stock `includedir /srv/xinetd.local` → drop-in CRITICAL (xinetd running); `.rpmnew` skipped; writable included dir reported |
 | `TestXinetdInlineServiceInConfReported` | service inline in `0644 xinetd.conf` with a `0777` server → CRITICAL |
@@ -216,11 +292,29 @@ world/group write. Prefer native systemd units over SysV scripts where possible.
 | `TestXinetdAttributeParsingRules` | mid-line `#` not a comment, `user=root` fails, `socket_type`/`wait`/`user` required, `disable = Yes` drops; braces in values do not hide the next service |
 | `TestXinetdRunningWithDashF` | running `xinetd -f /opt/xi/xinetd.conf` → that file's service reported, `/etc/xinetd.conf`'s includedir not loaded |
 | `TestServerTargetViaSymlinkIntoProcIgnored` | `/run/fdlink -> /proc/self/fd`; target `/run/fdlink/0` → quiet |
-| `TestPseudoPathServerTargetsIgnored` | S-01: `/dev/stdin`, `/dev/fd/3`, `/proc/self/fd/0` inetd/xinetd targets → quiet |
+| `TestPseudoPathServerTargetsIgnored` | `/dev/stdin`, `/dev/fd/3`, `/proc/self/fd/0` inetd/xinetd targets → quiet |
+
+`postfix_test.go` (Postfix pipe transports):
+
+| Test | What it proves |
+|------|----------------|
+| `TestPostfixPipeWritableScriptReferenced` | referenced pipe, writable argv script, Postfix running → reported for `filter`, not inert |
+| `TestPostfixPipeUserRootSkipped` | `user=root` pipe → quiet (Postfix forbids it) |
+| `TestPostfixNumericUserOwningScriptQuiet` | `user=980` resolves to `filter`; `filter`'s own script → quiet |
+| `TestPostfixPipeUnreferencedIsLow` | writable script, no routing reference → LOW "not referenced" |
+| `TestPostfixPipeInertWhenStopped` | referenced but Postfix neither running nor enabled → LOW inert |
+| `TestPostfixPipeEnabledNotRunningReported` | referenced, not running but enabled (wants symlink) → reported, not inert |
+| `TestPostfixStockQuiet` | stock `master.cf` (commented pipe examples, non-pipe services) → quiet |
+| `TestPostfixPipeReplaceableViaDir` | script not writable but its `0777` directory lets another user replace it → reported |
+| `TestPostfixReferenceViaTransportMaps` | reference through a `transport_maps` flat file → reported |
+| `TestPostfixReferenceViaMasterOverride` | reference through a `master.cf` `-o content_filter=` override → reported |
+| `TestPostfixArgvContinuationLines` | `argv=` spanning continuation lines → script still found |
+| `TestPostfixInterpreterArgvScript` | `argv=/bin/sh /opt/pf/s.sh` → the script argument is checked |
+| `TestPipeUserAndArgv` | `user=`, `user=u:g`, missing user, missing argv parsing |
 
 ## Known limits
 - Running processes whose program is not named by any SysV/inetd/xinetd config are covered by
-  T-25, not here.
+  T-22, not here.
 - A script whose service is neither boot-enabled nor ever started is still reported at the
   computed severity: root starting the service is a normal event.
 - xinetd `-inetd_compat` (also reading `/etc/inetd.conf`) is covered only through the inetd
@@ -229,3 +323,12 @@ world/group write. Prefer native systemd units over SysV scripts where possible.
   bad value in another attribute (e.g. an unknown `socket_type`) is still treated as loaded.
 - `-f` is only seen for a running xinetd. When none is running, the next start is assumed to
   read `/etc/xinetd.conf`.
+- **Postfix:** the check reads the stock config directory `/etc/postfix`; a non-default
+  `config_directory` (set with `postfix -c` or `alternate_config_directories`) is not
+  followed. Reference detection covers `content_filter`, `*_transport` parameters,
+  `transport_maps` flat-file sources, and `master.cf` `-o` overrides; a reference held only
+  in a database-backed map (`hash:`/`lmdb:` with no readable source), or in an exotic
+  routing path, is not seen, so the finding is reported LOW (unreferenced) rather than at
+  full severity — never hidden. SELinux/AppArmor confinement of the pipe child is not
+  modelled: on RHEL/CentOS the `postfix_pipe_t` domain limits the child's writes even
+  though it runs with the target user's UID.

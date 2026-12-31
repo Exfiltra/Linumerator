@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"testing"
 
 	"linumerator/checks/probe"
@@ -25,6 +26,7 @@ type Env struct {
 	groups   map[string]int
 	mounts   []string
 	commands map[string]string
+	xattrs   map[string]map[string][]byte
 }
 
 // New returns an empty sandbox that behaves like a plain ext4 host: root owns
@@ -81,6 +83,21 @@ func (e *Env) WithMounts(lines ...string) *Env {
 // program name, e.g. map with "getcap" for a getcap run.
 func (e *Env) WithCommands(output map[string]string) *Env {
 	e.commands = output
+	return e
+}
+
+// WithXattr makes the target report value as the extended attribute name of
+// absolute. Attributes in the security namespace (security.capability) need
+// CAP_SETFCAP to write for real, so the sandbox supplies them through
+// probe.Target.Xattr instead; every attribute not set here reads as absent.
+func (e *Env) WithXattr(absolute, name string, value []byte) *Env {
+	if e.xattrs == nil {
+		e.xattrs = map[string]map[string][]byte{}
+	}
+	if e.xattrs[absolute] == nil {
+		e.xattrs[absolute] = map[string][]byte{}
+	}
+	e.xattrs[absolute][name] = value
 	return e
 }
 
@@ -173,7 +190,15 @@ func (e *Env) Target() probe.Target {
 	if commands == nil {
 		commands = map[string]string{}
 	}
-	return probe.Sandbox(e.root, commands)
+	t := probe.Sandbox(e.root, commands)
+	xattrs := e.xattrs
+	t.Xattr = func(absolute, name string) ([]byte, error) {
+		if v, ok := xattrs[absolute][name]; ok {
+			return v, nil
+		}
+		return nil, syscall.ENODATA
+	}
+	return t
 }
 
 func (e *Env) write(absolute string, mode os.FileMode, body string, uid, gid int) {

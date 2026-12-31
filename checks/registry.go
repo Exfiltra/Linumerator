@@ -11,19 +11,18 @@
 //	T-07..T-08  scheduled exec   (cron, systemd units & ELF RPATH/RUNPATH)
 //	T-09..T-11  writable files   (account DBs, ld.so.preload, login profiles)
 //	T-12..T-13  remote/container (Docker/Podman/containerd/CRI-O/privileged container, NFS)
-//	T-15        privileged groups (lxd/lxc, disk, adm, shadow, video)
-//	T-16..T-17  escalation config (writable PATH dirs, doas)
-//	T-18        credential hygiene (histories, SSH keys, credential & config stores, process cmdlines)
-//	T-20        writable critical root configuration
-//	T-21        system security configuration (kernel sysctls, ASLR, MAC, login.defs)
-//	T-23        sshd configuration
-//	T-24        SysV / inetd     (writable init.d scripts, inetd/xinetd config & server binaries)
-//	T-25        process programs (writable binaries & interpreter scripts of running processes)
-//	T-26        session sockets  (connectable tmux server sockets)
-//	T-27        database trust   (passwordless PostgreSQL/Redis/MySQL)
+//	T-14        privileged groups (lxd/lxc, disk, libvirt, incus-admin, microk8s, adm, shadow, …)
+//	T-15..T-16  escalation config (writable PATH dirs, doas)
+//	T-17        credential hygiene (histories, SSH keys, credential & config stores, process cmdlines)
+//	T-18        writable critical root configuration
+//	T-19        system security configuration (kernel sysctls, ASLR, MAC, login.defs)
+//	T-20        sshd configuration
+//	T-21        SysV / inetd     (writable init.d scripts, inetd/xinetd config & server binaries, Postfix pipes)
+//	T-22        process programs (writable binaries & interpreter scripts of running processes)
+//	T-23        session sockets  (connectable tmux server sockets)
+//	T-24        database trust   (passwordless PostgreSQL/Redis/MySQL)
 //
-// Retired IDs are not reused: T-14 (ASLR) and T-22 (mount/MAC/login.defs) were
-// folded into T-21; T-19 was withdrawn.
+// IDs are sequential, in output order.
 package checks
 
 import (
@@ -148,77 +147,77 @@ var registry = []Entry{
 	},
 	// --- privileged group membership --------------------------------------
 	{
-		ID: "T-15", Ref: "TA0004",
-		Name: "Privileged group membership (lxd/lxc, disk, adm, shadow, video)",
-		Doc:  "T-15-privileged-groups.md",
+		ID: "T-14", Ref: "TA0004",
+		Name: "Privileged group membership (lxd/lxc, disk, libvirt, incus-admin, microk8s, adm, shadow, …)",
+		Doc:  "T-14-privileged-groups.md",
 		Run:  groupprivesc.Check,
 	},
 	// --- escalation configuration -----------------------------------------
 	{
-		ID: "T-16", Ref: "T1574.007",
+		ID: "T-15", Ref: "T1574.007",
 		Name: "Writable directories on the command search path",
-		Doc:  "T-16-writable-path-dirs.md",
+		Doc:  "T-15-writable-path-dirs.md",
 		Run:  pathdirs.Check,
 	},
 	{
-		ID: "T-17", Ref: "T1548.003",
+		ID: "T-16", Ref: "T1548.003",
 		Name: "Permissive or writable doas configuration",
-		Doc:  "T-17-doas-configuration.md",
+		Doc:  "T-16-doas-configuration.md",
 		Run:  doasconf.Check,
 	},
 	// --- credential exposure & SSH hygiene --------------------------------
 	{
-		ID: "T-18", Ref: "T1552",
-		Name: "Exposed credentials in shell history, SSH keys, and config stores",
-		Doc:  "T-18-exposed-credentials.md",
+		ID: "T-17", Ref: "T1552",
+		Name: "Exposed credentials in shell history, SSH keys, config stores and process command lines",
+		Doc:  "T-17-exposed-credentials.md",
 		Run:  credexposure.Check,
 	},
 	// --- writable privileged files ----------------------------------------
 	{
-		ID: "T-20", Ref: "T1556.003",
+		ID: "T-18", Ref: "T1556.003",
 		Name: "Writable critical root configuration (sudoers, PAM, polkit, udev, hooks, GRUB)",
-		Doc:  "T-20-writable-critical-configs.md",
+		Doc:  "T-18-writable-critical-configs.md",
 		Run:  writableconfigs.Check,
 	},
 	// --- system security configuration ----------------------------------
 	{
-		ID:   "T-21",
+		ID:   "T-19",
 		Name: "System security configuration (kernel sysctls, ASLR, SELinux/AppArmor, login.defs)",
-		Doc:  "T-21-system-security-configuration.md",
+		Doc:  "T-19-system-security-configuration.md",
 		Run:  sysconfig.Check,
 	},
 	{
-		ID: "T-23", Ref: "T1021.004",
+		ID: "T-20", Ref: "T1021.004",
 		Name: "SSH daemon configuration and writable sshd config files",
-		Doc:  "T-23-sshd-configuration.md",
+		Doc:  "T-20-sshd-configuration.md",
 		Run:  sshdconfig.Check,
 	},
 	// --- SysV / inetd service execution -----------------------------------
 	{
-		ID: "T-24", Ref: "T1037",
-		Name: "Writable SysV init scripts and inetd/xinetd configuration and server binaries",
-		Doc:  "T-24-sysv-inetd-services.md",
+		ID: "T-21", Ref: "T1037",
+		Name: "Writable SysV init scripts, inetd/xinetd configuration and server binaries, and Postfix pipe transports",
+		Doc:  "T-21-sysv-inetd-services.md",
 		Run:  sysvinit.Check,
 	},
 	// --- running process executables & scripts ----------------------------
 	{
-		ID: "T-25", Ref: "T1574",
+		ID: "T-22", Ref: "T1574",
 		Name: "Writable binaries and interpreter scripts of running processes",
-		Doc:  "T-25-running-process-programs.md",
+		Doc:  "T-22-running-process-programs.md",
 		Run:  procprograms.Check,
 	},
 	// --- session / agent sockets ------------------------------------------
 	{
-		ID: "T-26", Ref: "T1563",
+		ID: "T-23", Ref: "T1563",
 		Name: "Connectable tmux session sockets",
-		Doc:  "T-26-session-sockets.md",
+		Doc:  "T-23-session-sockets.md",
 		Run:  sessionsockets.Check,
 	},
 	// --- passwordless local databases -------------------------------------
 	{
-		ID: "T-27", Ref: "T1552.001",
-		Name: "Local databases accepting passwordless connections (PostgreSQL trust, Redis, MySQL)",
-		Doc:  "T-27-database-trust.md",
+		ID: "T-24", Ref: "T1552.001",
+		Name: "Local databases accepting passwordless connections (PostgreSQL trust, Redis, MongoDB, MySQL)",
+		Doc:  "T-24-database-trust.md",
 		Run:  dbconfig.Check,
 	},
 }

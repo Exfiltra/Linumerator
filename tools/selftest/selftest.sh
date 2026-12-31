@@ -53,11 +53,11 @@ printf 'PATH=%s/tc3bin:/usr/bin:/bin\n* * * * * tc3job.sh\n' "$ROOT" | crontab -
 printf 'PATH=%s/tc3bin:/usr/bin:/bin\n* * * * * %s/tc1.sh\n* * * * * tc3job.sh\n' "$ROOT" "$ROOT" | crontab -u "$VICTIM" -
 say "TC3  writable PATH dir + relative command (crontab for $VICTIM)"
 
-# --- TC4  (T-15 / Issue 3): membership of the disk group (raw block device = root).
+# --- TC4  (T-14 / Issue 3): membership of the disk group (raw block device = root).
 gpasswd -a "$MEMBER" disk >/dev/null 2>&1
 say "TC4  $MEMBER added to the disk group"
 
-# --- TC5  (T-15): a human account added to the adm group must be flagged.
+# --- TC5  (T-14): a human account added to the adm group must be flagged.
 gpasswd -a "$MEMBER" adm >/dev/null 2>&1
 say "TC5  $MEMBER added to the adm group"
 
@@ -68,7 +68,7 @@ printf '#!/bin/sh\n: tc6\n' > "$ROOT/tc6dir/tc6.sh"; chown root:root "$ROOT/tc6d
 printf '* * * * * root %s/tc6dir/tc6.sh\n' "$ROOT" > /etc/cron.d/sttc6
 say "TC6  (negative) sticky dir -> root script NOT replaceable"
 
-# --- TC7  (T-15 / Issue 2 negative): the vendor-default group account must NOT be
+# --- TC7  (T-14 / Issue 2 negative): the vendor-default group account must NOT be
 #     flagged (RHEL: adm:adm via primary GID; Debian: syslog:adm).
 if [ -f /etc/debian_version ]; then VENDOR=syslog; else VENDOR=adm; fi
 say "TC7  (negative) vendor-default $VENDOR in adm must NOT be flagged"

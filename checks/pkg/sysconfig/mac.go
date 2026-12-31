@@ -87,13 +87,15 @@ func checkMACPosture(t probe.Target) ([]probe.Finding, bool) {
 		)}, true
 	}
 
-	return []probe.Finding{postureFinding(
+	f := postureFinding(
 		securityFSPath,
 		"neither SELinux nor AppArmor is enforcing",
 		"compromised daemons and root processes run unconfined by Mandatory Access Control",
 		"aa-status || sestatus   # fix: enable AppArmor or SELinux in enforcing mode",
 		probe.SevMedium,
-	)}, true
+	)
+	f.Confirm = "{ getenforce 2>/dev/null || true; }; { grep -H . /sys/module/apparmor/parameters/enabled 2>/dev/null || echo 'AppArmor not enabled'; }"
+	return []probe.Finding{f}, true
 }
 
 func parseSELinuxConfig(body string) string {

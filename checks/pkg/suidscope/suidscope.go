@@ -18,7 +18,7 @@ var scratchDirs = []string{"/tmp", "/var/tmp", "/dev/shm"}
 
 // systemDirs hold the binaries a distribution installs. A setuid bit here is
 // expected, so only the loader search path (RPATH/RUNPATH) of their setuid
-// binaries is inspected. A writable system directory itself is T-16's job.
+// binaries is inspected. A writable system directory itself is T-15's job.
 var systemDirs = []string{"/usr/bin", "/bin", "/usr/sbin", "/sbin", "/usr/local/bin", "/usr/local/sbin"}
 
 // maxScratchDepth bounds the walk inside the scratch directories.

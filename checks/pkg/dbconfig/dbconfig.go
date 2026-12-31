@@ -1,8 +1,8 @@
-// Package dbconfig implements check T-27: local database servers configured to
+// Package dbconfig implements check T-24: local database servers configured to
 // accept a local connection with no password. It reads configuration files and
 // /proc only, and never connects to a database (gap item G-10).
 //
-// Three passwordless conditions are reported:
+// Four passwordless conditions are reported:
 //
 //   - PostgreSQL pg_hba.conf with a "trust" rule that a connection can actually
 //     reach. pg_hba is first-match-wins, so a trust rule that an earlier rule fully
@@ -16,11 +16,17 @@
 //   - MySQL/MariaDB started with skip-grant-tables, which disables authentication:
 //     any local user connects as root@localhost. Read from server option groups
 //     ([mysqld], [server], [mariadb], ...) and from a running mysqld's command line.
+//   - MongoDB mongod with access control off (no security.authorization: enabled,
+//     no --auth/keyFile): any local user is a database administrator.
+//
+// A running server whose config the scanning user cannot read (EL9: /etc/redis
+// 0750, PostgreSQL data directories 0700) is reported LOW "unconfirmed" with a
+// confirm command; the scanner never connects to find out.
 //
 // A configuration finding whose server is not running is inert and reported LOW;
 // it becomes reachable as soon as the service starts.
 //
-// Documentation: docs/T-27-database-trust.md
+// Documentation: docs/T-24-database-trust.md
 package dbconfig
 
 import (
@@ -48,6 +54,7 @@ func scan(t probe.Target) (bool, string) {
 	findings = append(findings, scanPgHba(t, procs)...)
 	findings = append(findings, scanRedis(t, procs)...)
 	findings = append(findings, scanMySQL(t, procs)...)
+	findings = append(findings, scanMongo(t, procs)...)
 	return probe.Verdict(t.Report(probe.Dedupe(findings)))
 }
 
@@ -112,6 +119,9 @@ func running(procs []proc, names ...string) (proc, bool) {
 func inert(f probe.Finding, server string) probe.Finding {
 	f.Sev = probe.SevLow
 	f.Effect = f.Effect + " - inert while no " + server + " is running (none is)"
+	// With no server running the connect cannot succeed, so do not print it as a
+	// ready exploit; the confirm (reading the config) still applies.
+	f.Exploit = ""
 	return f
 }
 
@@ -154,6 +164,7 @@ type hbaRule struct {
 	addr   string // "" for local
 	method string
 	opts   []string // auth options after the method, e.g. clientcert=verify-full
+	file   string   // the file holding the record (an included file, or pg_hba.conf)
 }
 
 func parseHba(content string) []hbaRule {
@@ -530,12 +541,34 @@ func scanPgHba(t probe.Target, procs []proc) []probe.Finding {
 	_, pgRunning := running(procs, "postgres", "postmaster")
 	var findings []probe.Finding
 	nets := readLocalNets(t)
-	for _, p := range pgHbaPaths(t) {
-		content, err := t.Read(p)
-		if err != nil {
+	// pg_hba.conf files: the common packaged locations plus those of every running
+	// cluster (custom data directory, hba_file, config_file).
+	clusters := pgClusters(t, procs)
+	byHba := map[string]*pgCluster{}
+	paths := pgHbaPaths(t)
+	for i := range clusters {
+		c := &clusters[i]
+		if _, dup := byHba[c.hba]; dup {
 			continue
 		}
-		rules := parseHba(content)
+		byHba[c.hba] = c
+		if !has(paths, c.hba) {
+			paths = append(paths, c.hba)
+		}
+	}
+	for _, p := range paths {
+		cl := byHba[p]
+		rules, unread, err := expandHba(t, p)
+		if err != nil {
+			if cl != nil {
+				findings = append(findings, pgUnconfirmed(t, *cl))
+			}
+			continue
+		}
+		unreadNote := ""
+		if len(unread) > 0 {
+			unreadNote = "; included " + strings.Join(unread, ", ") + " could not be read (its rules are unknown)"
+		}
 		for i, r := range rules {
 			if r.method != "trust" {
 				continue
@@ -585,16 +618,57 @@ func scanPgHba(t probe.Target, procs []proc) []probe.Finding {
 				gains = "PostgreSQL superuser (code execution as the postgres OS user)"
 				effect = "connect as the postgres superuser with no password, then run COPY ... TO PROGRAM for code execution as the postgres OS user"
 			}
+			// Build psql for the role this rule actually trusts and the transport it
+			// uses: a local rule is a Unix-domain socket (no -h); COPY ... TO PROGRAM
+			// needs superuser, so only mention it then.
+			pgRole := "postgres"
+			if !superuser {
+				for _, u := range reachable {
+					if u != "all" {
+						pgRole = u
+						break
+					}
+				}
+			}
+			pgHost := "-h 127.0.0.1 "
+			if r.ctype == "local" {
+				pgHost = ""
+				if cl != nil && cl.sockDir != "" && cl.sockDir != "/var/run/postgresql" && cl.sockDir != "/run/postgresql" {
+					pgHost = "-h " + probe.ShellQuote(cl.sockDir) + " "
+				}
+			}
+			if cl != nil && cl.port != 0 && cl.port != 5432 {
+				pgHost += "-p " + strconv.Itoa(cl.port) + " "
+			}
+			pgExploit := "psql " + pgHost + "-U " + pgRole + " -tc 'select current_user'   # connects with no password"
+			if replicationOnly {
+				pgExploit = "pg_basebackup " + pgHost + "-U " + pgRole + " -D /tmp/pgbackup -Fp -Xs -P   # copies the whole cluster (including role password hashes) with no password"
+			} else if superuser {
+				pgExploit += "; then COPY ... TO PROGRAM runs code as the postgres OS user"
+			}
+			where := ""
+			if r.file != "" && r.file != p {
+				where = " (included from " + p + ")"
+			}
+			if cl != nil {
+				where += fmt.Sprintf("; used by the running server PID %d", cl.pid)
+			}
+			ruleFile := p
+			if r.file != "" {
+				ruleFile = r.file
+			}
 			f := probe.Finding{
-				Path:     p,
-				Evidence: fmt.Sprintf("has a reachable passwordless trust rule: %q (rule %d of %d)", r.line, i+1, len(rules)) + sslNote,
+				Path:     ruleFile,
+				Evidence: fmt.Sprintf("has a reachable passwordless trust rule: %q (rule %d of %d)", r.line, i+1, len(rules)) + where + sslNote + unreadNote,
 				Actor:    "any local user",
 				Gains:    gains,
 				Effect:   effect,
-				Command:  "replace 'trust' with 'scram-sha-256' (or 'peer' for local) in " + p + " and reload PostgreSQL",
+				Command:  "replace 'trust' with 'scram-sha-256' (or 'peer' for local) in " + ruleFile + " and reload PostgreSQL",
+				Confirm:  "grep -nE '^[^#].*trust' " + probe.ShellQuote(ruleFile),
+				Exploit:  pgExploit,
 				Sev:      sev,
 			}
-			if !pgRunning {
+			if !pgRunning && cl == nil {
 				f = inert(f, "PostgreSQL server")
 			}
 			findings = append(findings, f)
@@ -784,23 +858,57 @@ func redisRootPath(t probe.Target, c redisConfig, server proc) (how string, ok b
 }
 
 // redisMajor returns the major version of a running Redis/Valkey server without
-// executing anything: Valkey is always >= 7; for redis-server the installed
-// Debian package version is used, but only when the process's executable is that
-// package's binary (a container or self-built server may be any version).
+// executing the server: Valkey is always >= 7; for redis-server the installed
+// package version (Debian dpkg status, else rpm -qf on the binary) is used, but
+// only when the process's executable is that package's binary (a container or
+// self-built server may be any version).
 func redisMajor(t probe.Target, server proc) (int, bool) {
 	if server.comm == "valkey-server" {
 		return 7, true
 	}
 	exe, err := os.Readlink(t.Path(fmt.Sprintf("/proc/%d/exe", server.pid)))
-	if err != nil || strings.TrimSuffix(exe, " (deleted)") != "/usr/bin/redis-server" {
+	if err != nil {
+		if !os.IsPermission(err) {
+			return 0, false
+		}
+		// Another user's process (a non-root scan): /proc/<pid>/exe is not
+		// readable, so fall back to the executable path the process shows as
+		// argv[0] / the start of its title.
+		if len(server.args) == 0 {
+			return 0, false
+		}
+		exe = strings.Fields(server.args[0] + " ")[0]
+	}
+	if strings.TrimSuffix(exe, " (deleted)") != "/usr/bin/redis-server" {
 		return 0, false
 	}
 	ver, ok := dpkgVersions(t)["redis-server"]
+	if !ok {
+		ver, ok = rpmOwnerVersion(t, "/usr/bin/redis-server")
+	}
 	if !ok {
 		return 0, false
 	}
 	major, _, _ := parseVersion(ver)
 	return major, major > 0
+}
+
+// rpmOwnerVersion returns the version of the RPM package that owns file (rpm -qf;
+// a read-only query of the RPM database, under the probe command timeout). ok is
+// false on non-RPM hosts or when no package owns the file.
+func rpmOwnerVersion(t probe.Target, file string) (string, bool) {
+	if !t.Exists("/var/lib/rpm") && !t.Exists("/usr/lib/sysimage/rpm") {
+		return "", false
+	}
+	out, err := t.Command("rpm", "-qf", "--qf", "%{VERSION}\\n", file)
+	if err != nil {
+		return "", false
+	}
+	v := strings.TrimSpace(strings.SplitN(out, "\n", 2)[0])
+	if v == "" || strings.Contains(v, " ") {
+		return "", false // "file ... is not owned by any package"
+	}
+	return v, true
 }
 
 // dpkgVersions maps installed Debian packages to their versions (from
@@ -916,65 +1024,6 @@ func redisWho(t probe.Target, c redisConfig) (who, note string, ok bool) {
 		n += ", " + r.Limit
 	}
 	return r.Scope, n, true
-}
-
-func scanRedis(t probe.Target, procs []proc) []probe.Finding {
-	server, isRunning := running(procs, "redis-server", "valkey-server")
-	var findings []probe.Finding
-	for _, p := range []string{"/etc/redis/redis.conf", "/etc/redis.conf", "/etc/valkey/valkey.conf"} {
-		content, err := t.Read(p)
-		if err != nil {
-			continue
-		}
-		c := evalRedis(t, content)
-		if c.aclUnread == "" && (!c.def.on || !c.def.nopass || c.def.cmds == "none") {
-			continue // authentication required, or the default user can do nothing
-		}
-		who, listenNote, reachable := redisWho(t, c)
-		if !reachable {
-			continue // no other local user can connect to the server at all
-		}
-		sev := probe.SevMedium
-		gains := "unauthenticated Redis access"
-		effect := "connect to Redis with no password and read/alter all keys"
-		evidence := "leaves the default user enabled with no password (no requirepass, no ACL password)"
-		if isRunning && server.uid == 0 && c.def.cmds == "all" && c.aclUnread == "" {
-			if how, ok := redisRootPath(t, c, server); ok {
-				sev = probe.SevHigh
-				gains = "root (via the Redis server)"
-				effect = fmt.Sprintf("connect to the unauthenticated server (PID %d, %s running as root) and use %s for code execution as root", server.pid, server.comm, how)
-			} else {
-				effect = fmt.Sprintf("connect to the unauthenticated server (PID %d, %s running as root) with no password and read/alter all keys; %s", server.pid, server.comm, how)
-			}
-		}
-		if c.def.cmds == "some" {
-			evidence += "; the default user's commands are restricted (verify whether CONFIG/MODULE are allowed)"
-		}
-		if c.aclUnread != "" {
-			evidence = "uses aclfile " + c.aclUnread + ", which could not be read; the default user may be unauthenticated - unconfirmed"
-			sev = probe.SevLow
-		}
-		if listenNote != "" {
-			evidence += "; " + listenNote
-		}
-		if c.exposed && (c.port != 0 || c.tlsPort != 0) {
-			evidence += "; protected-mode/bind also exposes it beyond localhost"
-		}
-		f := probe.Finding{
-			Path:     p,
-			Evidence: evidence,
-			Actor:    who,
-			Gains:    gains,
-			Effect:   effect,
-			Command:  "set a strong requirepass (or an ACL password for the default user) in " + p + " and run the server as a non-root user",
-			Sev:      sev,
-		}
-		if !isRunning {
-			f = inert(f, "redis-server/valkey-server")
-		}
-		findings = append(findings, f)
-	}
-	return findings
 }
 
 // ------------------------------------------------------------- MySQL/MariaDB
@@ -1105,13 +1154,38 @@ type grantSetting struct {
 	unconfirmed string // why the file is only assumed to be read
 }
 
+// varSetting is one value assignment to a tracked server variable
+// (secure-file-priv, plugin-dir) found in a server option group or on the
+// command line (group ""). Settings are kept in read order; the last applicable
+// one wins, like the server's option parser.
+type varSetting struct {
+	file, group, name, value string
+}
+
+// trackedVar reports whether an option (an option-file line or a command-line
+// argument without its leading "--") sets a server variable the root-UDF check
+// needs. The name is normalised the way my_getopt does (lowercase, "-"/"_"
+// interchangeable, a "loose-" prefix dropped). A bare name with no value, or an
+// explicit empty value, both yield value "".
+func trackedVar(opt string) (name, value string) {
+	n, v, _ := strings.Cut(opt, "=")
+	n = strings.ReplaceAll(strings.ToLower(strings.TrimSpace(n)), "_", "-")
+	n = strings.TrimPrefix(n, "loose-")
+	switch n {
+	case "secure-file-priv", "plugin-dir":
+		return n, optionValue(v)
+	}
+	return "", ""
+}
+
 // mysqlOptions walks the option files in the server's read order, following
 // !include and !includedir where they appear, and returns every skip-grant-tables
-// setting in a server group.
+// setting in a server group, plus the tracked variable assignments (vars).
 type mysqlOptions struct {
 	t        probe.Target
 	seen     map[string]bool
 	settings []grantSetting
+	vars     []varSetting
 }
 
 func (m *mysqlOptions) readFile(file, unconfirmed string, depth int) {
@@ -1147,6 +1221,9 @@ func (m *mysqlOptions) readFile(file, unconfirmed string, depth int) {
 		opt := stripEndComment(line)
 		if set, val := skipGrantSetting(opt); set {
 			m.settings = append(m.settings, grantSetting{file: file, group: group, val: val, raw: opt, unconfirmed: unconfirmed})
+		}
+		if name, value := trackedVar(opt); name != "" {
+			m.vars = append(m.vars, varSetting{file: file, group: group, name: name, value: value})
 		}
 	}
 }
@@ -1340,9 +1417,10 @@ func instanceFor(p *proc) mysqlInstance {
 	return in
 }
 
-// settings collects the skip-grant-tables settings this instance reads: its
-// option files in order, then its command line.
-func (in mysqlInstance) settings(t probe.Target) []grantSetting {
+// collect reads the skip-grant-tables settings and tracked variables this
+// instance reads: its option files in order, then its command line (which the
+// server applies last).
+func (in mysqlInstance) collect(t probe.Target) *mysqlOptions {
 	m := &mysqlOptions{t: t, seen: map[string]bool{}}
 	switch {
 	case in.noDefaults:
@@ -1370,16 +1448,193 @@ func (in mysqlInstance) settings(t probe.Target) []grantSetting {
 		}
 	}
 	if in.proc != nil && len(in.proc.args) > 1 {
+		cmdline := fmt.Sprintf("/proc/%d/cmdline", in.proc.pid)
 		for _, a := range in.proc.args[1:] {
 			if !strings.HasPrefix(a, "--") {
 				continue
 			}
-			if set, val := skipGrantSetting(strings.TrimPrefix(a, "--")); set {
-				m.settings = append(m.settings, grantSetting{file: fmt.Sprintf("/proc/%d/cmdline", in.proc.pid), val: val, raw: a})
+			opt := strings.TrimPrefix(a, "--")
+			if set, val := skipGrantSetting(opt); set {
+				m.settings = append(m.settings, grantSetting{file: cmdline, val: val, raw: a})
+			}
+			if name, value := trackedVar(opt); name != "" {
+				m.vars = append(m.vars, varSetting{file: cmdline, name: name, value: value})
 			}
 		}
 	}
-	return m.settings
+	return m
+}
+
+// resolveVar returns the last value set for a tracked variable that the server
+// of flavour srv and version ver reads (version groups are honoured). set is
+// false when no applicable assignment was found.
+func resolveVar(vars []varSetting, name string, srv mysqlServer, ver string) (value string, set bool) {
+	for _, v := range vars {
+		if v.name == name && applies(v.group, srv, ver) {
+			value, set = v.value, true
+		}
+	}
+	return
+}
+
+// sfpState says whether FILE writes (SELECT ... INTO DUMPFILE) can reach the
+// plugin directory, which is what a UDF-to-OS-root path needs.
+type sfpState int
+
+const (
+	sfpOpen       sfpState = iota // secure_file_priv empty, or a dir that holds plugin_dir
+	sfpRestricted                 // a dir that does not hold plugin_dir, or NULL
+	sfpUnknown                    // the default could not be determined
+)
+
+// pathWithin reports whether child is parent or lies under it.
+func pathWithin(child, parent string) bool {
+	child, parent = path.Clean(child), path.Clean(parent)
+	return child == parent || strings.HasPrefix(child, parent+"/")
+}
+
+// pluginDir is the effective plugin directory: the configured value, or a
+// typical package default (which never lies under a restricted secure_file_priv
+// such as /var/lib/mysql-files).
+func pluginDir(vars []varSetting, srv mysqlServer, ver string) string {
+	if v, set := resolveVar(vars, "plugin-dir", srv, ver); set && v != "" {
+		return v
+	}
+	if srv.flavour == "mariadb" {
+		return "/usr/lib64/mariadb/plugin"
+	}
+	return "/usr/lib/mysql/plugin"
+}
+
+// probePluginDir refines pluginDir against the host filesystem so Debian/Ubuntu
+// MariaDB installs (which use /usr/lib/x86_64-linux-gnu/... or /usr/lib/mysql/plugin
+// rather than RHEL's /usr/lib64/mariadb/plugin) resolve the real directory on disk
+// while unit-test sandboxes with no /usr/lib tree keep the deterministic default.
+func probePluginDir(t probe.Target, vars []varSetting, srv mysqlServer, ver string) string {
+	if v, set := resolveVar(vars, "plugin-dir", srv, ver); set && v != "" {
+		return v
+	}
+	if srv.flavour == "mariadb" {
+		for _, cand := range []string{
+			"/usr/lib64/mariadb/plugin",
+			"/usr/lib/x86_64-linux-gnu/libmariadb3/plugin",
+			"/usr/lib/mysql/plugin",
+		} {
+			if t.Exists(cand) {
+				return cand
+			}
+		}
+		return "/usr/lib64/mariadb/plugin"
+	}
+	for _, cand := range []string{"/usr/lib64/mysql/plugin", "/usr/lib/mysql/plugin"} {
+		if t.Exists(cand) {
+			return cand
+		}
+	}
+	return "/usr/lib/mysql/plugin"
+}
+
+// classifySFP maps a secure_file_priv value to an sfpState, given the effective
+// plugin directory.
+func classifySFP(sfp, pdir string) sfpState {
+	sfp = strings.TrimSpace(sfp)
+	switch {
+	case sfp == "":
+		return sfpOpen // empty: FILE operations are unrestricted
+	case strings.EqualFold(sfp, "NULL"):
+		return sfpRestricted // import/export disabled
+	case pathWithin(pdir, sfp):
+		return sfpOpen // the restriction directory contains the plugin dir
+	default:
+		return sfpRestricted
+	}
+}
+
+// secureFilePriv resolves the effective secure_file_priv for a running server
+// and classifies whether FILE writes can reach the plugin directory. value is
+// the resolved or defaulted value; fromConfig says it came from an option file
+// or the command line rather than a compiled default.
+//
+// A value explicitly set in a server group settles it. With no setting, the
+// compiled default decides, and that default is build-dependent (verified live):
+//   - MySQL >= 5.7: /var/lib/mysql-files (restricted) in the RPM/Debian packages
+//     since 5.6.34 / 5.7.x (confirmed on MySQL 8.0.46); <= 5.5: empty (open, the
+//     universal default before WL#6782). MySQL 5.6 (the 5.6.34 boundary is below
+//     X.Y granularity) or an unknown version: unknown.
+//   - MariaDB: the compiled default is distro-build-dependent and cannot be read
+//     statically - the RHEL MariaDB 10.11 build defaults to empty (open: a root
+//     INTO DUMPFILE succeeded live), the Debian/Ubuntu MariaDB 10.11 build to
+//     NULL (restricted: @@secure_file_priv is NULL, set by no config file). So an
+//     unset MariaDB secure_file_priv is reported unknown, not assumed open.
+//   - Unknown flavour: unknown.
+func secureFilePriv(vars []varSetting, srv mysqlServer, ver string) (st sfpState, value string, fromConfig bool) {
+	return secureFilePrivAt(vars, srv, ver, pluginDir(vars, srv, ver))
+}
+
+func secureFilePrivAt(vars []varSetting, srv mysqlServer, ver, pdir string) (st sfpState, value string, fromConfig bool) {
+	if v, set := resolveVar(vars, "secure-file-priv", srv, ver); set {
+		return classifySFP(v, pdir), v, true
+	}
+	if srv.flavour == "mysql" && ver != "" {
+		major, minor, _ := parseVersion(ver)
+		switch {
+		case major > 5 || (major == 5 && minor >= 7):
+			return sfpRestricted, "/var/lib/mysql-files", false
+		case major == 5 && minor <= 5:
+			return sfpOpen, "", false
+		}
+	}
+	return sfpUnknown, "", false // MariaDB, MySQL 5.6, or unknown flavour/version
+}
+
+// escalateSkipGrant upgrades a confirmed skip-grant-tables finding on a root-run
+// server to reflect the UDF-to-OS-root consequence an open FILE path adds.
+func escalateSkipGrant(fd *probe.Finding, in mysqlInstance, sfpSt sfpState, sfpVal, pdir string) {
+	switch sfpSt {
+	case sfpOpen:
+		fd.Sev = probe.SevCritical
+		fd.Gains = "OS root (any local user, via a UDF on the root-run server)"
+		fd.Effect = fmt.Sprintf("connect to MySQL with no password as root@localhost, then write a shared object into the plugin directory %s with SELECT ... INTO DUMPFILE (secure_file_priv is empty) and load it with CREATE FUNCTION ... SONAME for code execution as root (%s PID %d runs as uid 0)", pdir, in.proc.comm, in.proc.pid)
+	case sfpUnknown:
+		fd.Effect += fmt.Sprintf("; %s PID %d runs as root (uid 0): were secure_file_priv empty, a FILE-privileged account could load a UDF for OS root - unconfirmed, the default secure_file_priv is build-dependent (RHEL MariaDB empty/open, Debian MariaDB NULL/restricted) and is not set in the configuration read", in.proc.comm, in.proc.pid)
+	case sfpRestricted:
+		fd.Effect += fmt.Sprintf("; %s PID %d runs as root (uid 0) but secure_file_priv (%s) keeps FILE writes out of the plugin directory, blocking the UDF path to OS root", in.proc.comm, in.proc.pid, sfpVal)
+	}
+}
+
+// rootUDFFinding reports a root-run mysqld/mariadbd (uid 0) as a UDF-to-OS-root
+// primitive for a DB account holding FILE and CREATE FUNCTION. It never claims an
+// arbitrary local user gains root: that needs database credentials the check does
+// not test (LESSONS-LEARNED sections 6-7). ok is false when the server is not
+// root-run or the FILE path to the plugin directory is closed.
+func rootUDFFinding(in mysqlInstance, sfpSt sfpState, pdir string, sfpCfg bool) (probe.Finding, bool) {
+	if in.proc == nil || in.proc.uid != 0 {
+		return probe.Finding{}, false
+	}
+	f := probe.Finding{
+		Path:    fmt.Sprintf("/proc/%d/cmdline", in.proc.pid),
+		Actor:   "a MySQL account with the FILE and CREATE FUNCTION privileges",
+		Gains:   "OS root (code execution as root via a user-defined function)",
+		Effect:  fmt.Sprintf("from such an account, write a shared object into the plugin directory %s with SELECT ... INTO DUMPFILE and load it with CREATE FUNCTION ... SONAME, running code as root", pdir),
+		Command: "run " + in.proc.comm + " as a non-root user (user=mysql) and set secure_file_priv to a directory outside the plugin directory",
+		Confirm: fmt.Sprintf("ps -o uid=,user=,comm= -p %d; ls -ld %s 2>/dev/null || true   # uid 0 = server runs as OS root", in.proc.pid, probe.ShellQuote(pdir)),
+	}
+	switch sfpSt {
+	case sfpOpen:
+		src := "the compiled default"
+		if sfpCfg {
+			src = "set in the server configuration"
+		}
+		f.Evidence = fmt.Sprintf("%s (PID %d) runs as root (uid 0) and secure_file_priv is empty (%s), so a FILE-privileged DB account's writes reach the plugin directory %s", in.proc.comm, in.proc.pid, src, pdir)
+		f.Sev = probe.SevMedium
+		return f, true
+	case sfpUnknown:
+		f.Evidence = fmt.Sprintf("%s (PID %d) runs as root (uid 0); a FILE-privileged DB account gains OS root when secure_file_priv is empty; unconfirmed: secure_file_priv is not set in the configuration and its default is build-dependent (RHEL MariaDB empty/open, Debian MariaDB NULL/restricted, MySQL >= 5.7 restricted)", in.proc.comm, in.proc.pid)
+		f.Sev = probe.SevLow
+		return f, true
+	default: // sfpRestricted: FILE writes cannot reach the plugin directory
+		return probe.Finding{}, false
+	}
 }
 
 func scanMySQL(t probe.Target, procs []proc) []probe.Finding {
@@ -1400,45 +1655,68 @@ func scanMySQL(t probe.Target, procs []proc) []probe.Finding {
 		if in.proc != nil && in.proc.comm == "mariadbd" && srv.flavour != "mariadb" {
 			srv = mysqlServer{flavour: "mariadb"} // the process settles the flavour
 		}
-		st := decide(in.settings(t), srv)
+		data := in.collect(t)
+		st := decide(data.settings, srv)
+
+		// A running server with uid 0 is a UDF-to-OS-root primitive when FILE
+		// writes can reach the plugin directory (secure_file_priv empty).
+		rootProc := in.proc != nil && in.proc.uid == 0
+		var sfpSt = sfpUnknown
+		var sfpVal, pdir string
+		var sfpCfg bool
+		if rootProc {
+			pdir = probePluginDir(t, data.vars, srv, srv.version)
+			sfpSt, sfpVal, sfpCfg = secureFilePrivAt(data.vars, srv, srv.version, pdir)
+		}
+
 		if st.val == sgOff {
+			// No skip-grant-tables. A root-run server is still a UDF primitive for
+			// a FILE-privileged DB account (not for an arbitrary local user).
+			if f, ok := rootUDFFinding(in, sfpSt, pdir, sfpCfg); ok {
+				findings = append(findings, f)
+			}
 			continue
 		}
+
 		s := st.setting
-		if s.group == "" && st.val == sgOn {
-			// A running server started with --skip-grant-tables (the usual
-			// password-reset procedure, left running): the confirmed case.
-			findings = append(findings, probe.Finding{
-				Path:     s.file,
-				Evidence: fmt.Sprintf("running %s (PID %d) was started with --skip-grant-tables, which disables all authentication", in.proc.comm, in.proc.pid),
-				Actor:    "any local user",
-				Gains:    "MySQL root@localhost",
-				Effect:   "connect to MySQL with no password as root@localhost (full database control, and FILE/UDF code execution as the server's OS user)",
-				Command:  "restart " + in.proc.comm + " without --skip-grant-tables",
-				Sev:      probe.SevHigh,
-			})
-			continue
-		}
-		where := "[" + s.group + "]"
-		if s.group == "" {
-			where = "the command line"
+		mysqlClient := "mysql"
+		if in.proc != nil && in.proc.comm == "mariadbd" {
+			mysqlClient = "mariadb"
 		}
 		fd := probe.Finding{
-			Path:     s.file,
-			Evidence: "enables skip-grant-tables in " + where + ", which disables all MySQL authentication",
-			Actor:    "any local user",
-			Gains:    "MySQL root@localhost",
-			Effect:   "connect to MySQL with no password as root@localhost (full database control, and FILE/UDF code execution as the server's OS user)",
-			Command:  "remove skip-grant-tables from " + s.file + " and restart the server",
-			Sev:      probe.SevHigh,
+			Path:    s.file,
+			Actor:   "any local user",
+			Gains:   "MySQL root@localhost",
+			Effect:  "connect to MySQL with no password as root@localhost (full database control, and FILE/UDF code execution as the server's OS user)",
+			Command: "remove skip-grant-tables from " + s.file + " and restart the server",
+			Confirm: "grep -n skip-grant-tables " + probe.ShellQuote(s.file),
+			Exploit: mysqlClient + " -u root -e 'SELECT current_user()'   # connects with no password; full control, and FILE/UDF code execution as the server's OS user",
+			Sev:     probe.SevHigh,
 		}
-		switch {
-		case st.val == sgInvalid:
-			fd.Sev = probe.SevLow
-			fd.Evidence += "; unconfirmed: " + st.note
-		case s.unconfirmed != "":
-			fd.Sev = probe.SevLow
-			fd.Evidence += "; unconfirmed: " + s.unconfirmed
+		if s.group == "" && st.val == sgOn && in.proc != nil {
+			// A running server started with --skip-grant-tables (the usual
+			// password-reset procedure, left running): the confirmed case.
+			fd.Evidence = fmt.Sprintf("running %s (PID %d) was started with --skip-grant-tables, which disables all authentication", in.proc.comm, in.proc.pid)
+			fd.Command = "restart " + in.proc.comm + " without --skip-grant-tables"
+		} else {
+			where := "[" + s.group + "]"
+			if s.group == "" {
+				where = "the command line"
+			}
+			fd.Evidence = "enables skip-grant-tables in " + where + ", which disables all MySQL authentication"
+			switch {
+			case st.val == sgInvalid:
+				fd.Sev = probe.SevLow
+				fd.Evidence += "; unconfirmed: " + st.note
+			case s.unconfirmed != "":
+				fd.Sev = probe.SevLow
+				fd.Evidence += "; unconfirmed: " + s.unconfirmed
+			}
+		}
+		// Confirmed skip-grant on a root-run server + an open FILE path = any
+		// local user to OS root via a UDF.
+		if rootProc && st.val == sgOn {
+			escalateSkipGrant(&fd, in, sfpSt, sfpVal, pdir)
 		}
 		if in.proc == nil {
 			fd = inert(fd, "mysqld/mariadbd")

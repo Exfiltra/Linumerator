@@ -1,7 +1,7 @@
-// Package procprograms implements check T-25: writable or replaceable binaries
+// Package procprograms implements check T-22: writable or replaceable binaries
 // and interpreter scripts executed by running processes (gap item G-3).
 //
-// Cron (T-07), systemd (T-08) and SysV/inetd (T-24) cover standard service
+// Cron (T-07), systemd (T-08) and SysV/inetd (T-21) cover standard service
 // definitions, but vendor agents, supervisor workers and custom loops often run
 // binaries or scripts from /opt, /srv or /usr/local that are not directly named
 // in a unit or crontab. Inspecting /proc/<pid>/exe and /proc/<pid>/cmdline finds
@@ -29,7 +29,7 @@
 // a non-root scan, the check returns probe.Unavailable ("error", never "false")
 // if no finding was already confirmed.
 //
-// Documentation: docs/T-25-running-process-programs.md
+// Documentation: docs/T-22-running-process-programs.md
 package procprograms
 
 import (
@@ -141,9 +141,9 @@ func scan(t probe.Target) (bool, string) {
 			effect := fmt.Sprintf("is the %s of running process %s (PID %d, running as %s%s); modifications run as %s when the process restarts or re-runs", pt.kind, comm, pid, victim, pt.note, victim)
 			if f, writable := t.WritableFor(perm, victim, effect); writable {
 				if pt.kind == "interpreter script" {
-					f.Command = fmt.Sprintf("cp %s /tmp/orig.$$ && append payload to %s   # runs as %s on next restart/invocation of %s", pt.path, pt.path, victim, comm)
+					f.Exploit = fmt.Sprintf("cp %s /tmp/orig.$$ && append payload to %s   # runs as %s on next restart/invocation of %s", pt.path, pt.path, victim, comm)
 				} else {
-					f.Command = fmt.Sprintf("cp /path/to/payload %s   # writable binary; overwrite it while %s (PID %d) is stopped (an in-place write fails with ETXTBSY while it is mapped), then it runs as %s on next start", pt.path, comm, pid, victim)
+					f.Exploit = fmt.Sprintf("cp /path/to/payload %s   # writable binary; overwrite it while %s (PID %d) is stopped (an in-place write fails with ETXTBSY while it is mapped), then it runs as %s on next start", pt.path, comm, pid, victim)
 				}
 				findings = append(findings, f)
 				continue
@@ -152,9 +152,21 @@ func scan(t probe.Target) (bool, string) {
 			repEffect := fmt.Sprintf("is the %s of running process %s (PID %d, running as %s%s); rename and replace it via its writable directory so the replacement runs as %s on next start", pt.kind, comm, pid, victim, pt.note, victim)
 			if f, rep := t.ReplaceableFor(pt.path, victim, repEffect); rep {
 				dir := path.Dir(pt.path)
-				f.Command = fmt.Sprintf("mv %s %s.bak && cp /path/to/payload %s && chmod +x %s   # writable directory %s allows replacing the running binary even while mapped", pt.path, pt.path, pt.path, pt.path, dir)
+				f.Exploit = fmt.Sprintf("mv %s %s.bak && cp /path/to/payload %s && chmod +x %s   # writable directory %s allows replacing the running binary even while mapped", pt.path, pt.path, pt.path, pt.path, dir)
 				findings = append(findings, f)
 			}
+		}
+
+		// Interpreter library-path hijack: a running Python process loads stdlib
+		// modules, .pth files and sys.path directories the actor may be able to write
+		// (gap cluster 4). Deduplication across a worker pool is handled by the final
+		// probe.Dedupe (keyed on path+evidence).
+		if interp, script, ok := pythonInvocation(t, pid, argv); ok {
+			if script != "" && (viaProcFS(t, script) || (underPrivateTmp(script) && !sameMountNS(t, pid))) {
+				script = "" // do not read a script that is not the host's file
+			}
+			ctx := fmt.Sprintf("running process %s (PID %d, running as %s)", comm, pid, victim)
+			findings = append(findings, t.PythonHijackFindings(interp, script, victim, ctx)...)
 		}
 	}
 
@@ -232,6 +244,37 @@ func extractTargets(t probe.Target, pid int, argv []string) []procTarget {
 		out = append(out, procTarget{path: script, kind: "interpreter script"})
 	}
 	return out
+}
+
+// pythonInvocation reports whether a running process is a CPython interpreter and
+// returns its interpreter program (the real exe when readable, else argv[0]) and the
+// script path it runs (resolved through /proc/<pid>/cwd), for PythonHijackFindings.
+func pythonInvocation(t probe.Target, pid int, argv []string) (interp, script string, ok bool) {
+	if len(argv) == 0 {
+		return "", "", false
+	}
+	exePath, exeDeleted := readProcLink(t, fmt.Sprintf("/proc/%d/exe", pid))
+	interpName := normalizeInterpreter(strings.TrimPrefix(path.Base(argv[0]), "-"))
+	args := argv[1:]
+	if interpName == "env" {
+		interpName, args = unwrapEnv(args)
+	}
+	if interpName != "python" {
+		if interpName == "" && exePath != "" && normalizeInterpreter(path.Base(exePath)) == "python" {
+			interpName = "python" // argv[0] was renamed; fall back to the exe basename
+		} else {
+			return "", "", false
+		}
+	}
+	interp = exePath
+	if interp == "" || exeDeleted {
+		interp = argv[0] // non-root scan (exe unreadable) or deleted: use argv[0]
+	}
+	cwd, cwdDeleted := readProcLink(t, fmt.Sprintf("/proc/%d/cwd", pid))
+	if cwdDeleted {
+		cwd = ""
+	}
+	return interp, extractScriptArg("python", args, cwd), true
 }
 
 // normalizeInterpreter maps an executable basename (including versioned names

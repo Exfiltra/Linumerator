@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"path"
 	"sort"
+	"strings"
 
 	"linumerator/checks/pkg/gtfobins"
 	"linumerator/checks/probe"
@@ -63,11 +64,26 @@ func scan(t probe.Target) (bool, string) {
 	// content. Built lazily and reused across the whole scan.
 	matcher := newRenameMatcher(t)
 
+	// Package-ownership oracle for the custom-binary ELF audit, discovered once.
+	pkg := newPkgOwnership()
+
 	for _, perm := range setuidFilesWalk(t) {
 		if seen[perm.Path] {
 			continue
 		}
 		seen[perm.Path] = true
+
+		// Container overlay diff layers. Podman/containers-storage layers are handled
+		// fully here: Reach already suppresses a layer nobody can traverse, so a
+		// SUID-root (or user-owned, setgid, group-exec-only) binary a non-root user
+		// can reach is reported - neither T-12 (Docker data-roots only) nor T-04 used
+		// to cover it. For Docker overlay2 layers, skip only the exact file T-12
+		// reports (a world-exec SUID-root file under a traversable Docker data-root);
+		// a user-owned, setgid or group-exec-only SUID copy in a Docker layer is not
+		// covered by T-12 and is still reported here.
+		if isDockerOverlayLayerPath(perm.Path) && perm.SetUID() && perm.UID == 0 && perm.Mode&0o001 != 0 {
+			continue
+		}
 
 		// A nosuid mount neutralises the bit entirely.
 		if t.MountOf(perm.Path).BlockSetUID() {
@@ -81,6 +97,22 @@ func scan(t probe.Target) (bool, string) {
 		// or carrying a different name, is not covered by this and is still inspected
 		// below.
 		if expectedSetuid[base] && perm.Owner == "root" && perm.UID == 0 {
+			continue
+		}
+
+		victim := perm.Owner
+		if perm.SetGID() && !perm.SetUID() {
+			victim = perm.Group // setgid alone grants the group's identity
+		}
+		if victim == "" {
+			victim = "root"
+		}
+
+		// Gate on execute permission and directory reachability before content-probing
+		// or auditing (suppresses 0700 parent dirs, 4700 root:root, 4750 root:sudo,
+		// and empty groups).
+		actor, note, ok := suidActor(t, perm, victim)
+		if !ok {
 			continue
 		}
 
@@ -100,15 +132,15 @@ func scan(t probe.Target) (bool, string) {
 			}
 		}
 		if len(caps) == 0 {
-			continue // a setuid binary with no known break-out is not a finding
-		}
-
-		victim := perm.Owner
-		if perm.SetGID() && !perm.SetUID() {
-			victim = perm.Group // setgid alone grants the group's identity
-		}
-		if victim == "" {
-			victim = "root"
+			// No GTFOBins break-out and no renamed-copy match. A custom (non-distro)
+			// setuid-root binary can still be a privilege path through how it execs:
+			// a relative command (PATH hijack) or a hardcoded attacker-writable path.
+			custom := customBinaryFindings(t, perm, actor, pkg)
+			for i := range custom {
+				custom[i].Evidence += note
+			}
+			findings = append(findings, custom...)
+			continue
 		}
 
 		evidence := "is a " + perm.SetidLabel() + " GTFOBins binary (" + perm.ModeString() + " " + perm.OwnerString() + ")"
@@ -116,10 +148,11 @@ func scan(t probe.Target) (bool, string) {
 			evidence = "is a " + perm.SetidLabel() + " copy of " + renamedOf +
 				" under a non-standard name (" + perm.ModeString() + " " + perm.OwnerString() + ")"
 		}
+		evidence += note
 		findings = append(findings, probe.Finding{
 			Path:         perm.Path,
 			Evidence:     evidence,
-			Actor:        "any user on the system",
+			Actor:        actor,
 			Gains:        victim,
 			Capabilities: caps,
 		})
@@ -127,6 +160,159 @@ func scan(t probe.Target) (bool, string) {
 
 	sort.Slice(findings, func(i, j int) bool { return findings[i].Path < findings[j].Path })
 	return probe.Verdict(t.Report(findings))
+}
+
+// isDockerOverlayLayerPath reports whether p lies inside a Docker overlay2 diff
+// layer under the default data-root. Only the world-exec SUID-root file T-12
+// reports from such a layer is skipped (at the call site); everything else in a
+// Docker layer, and every Podman/containers-storage layer, is audited normally.
+func isDockerOverlayLayerPath(p string) bool {
+	return strings.HasPrefix(p, "/var/lib/docker/overlay2/") && strings.Contains(p, "/diff/")
+}
+
+// suidActor determines who can actually reach and execute a setuid/setgid binary
+// to gain victim's privileges. It honours world/group execute bits and applies
+// directory-traversal reachability.
+//
+// For an ordinary (non-admin) group it narrows via probe.Reach/GroupConfersAccess.
+// For an admin-like group (sudo/wheel/admin) or the root group (gid 0), probe's
+// Reach/dropSet would drop every member on the assumption they already hold root -
+// but a setuid binary hands root WITHOUT a password, while sudo demands one. A
+// wheel member with a locked or unknown password cannot sudo yet still gets euid 0
+// by running the binary. So for those groups suidbins computes traversal
+// reachability locally (adminGroupReach) and reports the group scope, returning a
+// note for the evidence. It still gates on directory traversal, so a 0700 parent
+// suppresses the finding exactly as Reach would.
+//
+// The returned note is appended to the finding's evidence; it is empty unless an
+// admin-like/root group is what confers access.
+func suidActor(t probe.Target, perm probe.Permission, victim string) (actor, note string, ok bool) {
+	var a probe.Audience
+	if perm.Mode&0o001 != 0 {
+		a.World = true
+	}
+
+	adminActor, adminNote := "", ""
+	if perm.Mode&0o010 != 0 && perm.Group != "" && !a.World {
+		if isAdminLikeGroup(perm.Group) {
+			// Reach would drop admin members; evaluate traversal locally so a locked-
+			// password admin member is not silently assumed to already hold root.
+			if members := adminGroupReach(t, perm.Path, perm.Group, victim); len(members) > 0 {
+				adminActor = groupActorScope(perm.Group, members)
+				adminNote = adminGroupNote(perm.Group)
+			}
+		} else if confers, known := t.GroupConfersAccess(perm.Group, victim); !known || confers {
+			a.Group = perm.GroupNameOrDefault()
+		}
+	}
+	if perm.SetGID() && !perm.SetUID() && perm.Owner != "" && perm.Owner != "root" && perm.Owner != victim {
+		a.Owner = perm.Owner
+	}
+	if a.World {
+		a.Group = ""
+	}
+
+	r, reached := t.Reach(perm.Path, a, victim)
+	switch {
+	case reached && adminActor != "":
+		return r.Scope + "; also " + adminActor, adminNote, true
+	case reached:
+		return r.Scope, "", true
+	case adminActor != "":
+		return adminActor, adminNote, true
+	default:
+		return "", "", false
+	}
+}
+
+// isAdminLikeGroup reports whether g is a sudo-granting admin group or the root
+// group (gid 0). probe.AdminGroups already lists sudo/wheel/admin/root; membership
+// in any of these is what Reach/dropSet drops, so these are the groups suidbins
+// must evaluate locally rather than through Reach.
+func isAdminLikeGroup(g string) bool { return probe.AdminGroups[g] }
+
+// adminGroupNote explains in the evidence why an admin-group grant still matters
+// for a setuid binary. For a sudo-granting group the point is that the binary
+// yields root without the password sudo would demand; for the root group (gid 0)
+// the point is simply that the member is not uid 0.
+func adminGroupNote(group string) string {
+	if group == "root" {
+		return " - members of group root (gid 0) that are not uid 0 can run it to gain the owner's privileges"
+	}
+	return " - members of admin group " + group +
+		" gain the owner's privileges by running this binary WITHOUT a password, even when their own password is locked or unknown (sudo would require it)"
+}
+
+// groupActorScope renders the actor for an admin/root group narrowed to the
+// members that can actually reach the binary.
+func groupActorScope(group string, members []string) string {
+	if len(members) == 1 {
+		return "user " + members[0]
+	}
+	return "members of group " + group
+}
+
+// adminGroupReach lists the non-root, non-victim members of an admin-like or root
+// group that can traverse every directory on the way to the setuid binary. probe's
+// Reach drops these members (dropSet), so traversal is computed here from the mode
+// bits of the ancestor directories. A directory the scanner cannot stat, or one it
+// cannot prove restrictive, is treated as passable so an unknown never hides a
+// finding - matching probe.Reach's own bias.
+func adminGroupReach(t probe.Target, file, group, victim string) []string {
+	var out []string
+	for _, m := range t.UnprivilegedMembers(group) {
+		if m == victim {
+			continue
+		}
+		if userCanTraverse(t, m, path.Dir(file)) {
+			out = append(out, m)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// userCanTraverse reports whether user can search every lexical ancestor directory
+// of dir (inclusive) up to the root. It mirrors the rule probe.Reach relies on: a
+// directory is searchable when its "other" execute bit is set, or the user owns it
+// (it can be chmod-ed), or its group-execute bit is set and the user is a member.
+// Symlinked and ACL-bearing ancestors cannot be resolved here, so they are treated
+// as passable rather than blocking (never hide a finding); this is a narrower
+// fallback than Reach, used only for the admin/root-group case Reach cannot score.
+func userCanTraverse(t probe.Target, user, dir string) bool {
+	for d := path.Clean(dir); ; d = path.Dir(d) {
+		perm, err := t.Stat(d)
+		if err == nil && perm.IsDir {
+			if !dirSearchableBy(t, perm, user) {
+				return false
+			}
+		}
+		if d == "/" {
+			break
+		}
+	}
+	return true
+}
+
+// dirSearchableBy reports whether user can search dir from its mode bits alone.
+func dirSearchableBy(t probe.Target, perm probe.Permission, user string) bool {
+	if perm.Mode&0o001 != 0 { // world-searchable
+		return true
+	}
+	if perm.Owner == user { // owner can chmod it open
+		return true
+	}
+	if perm.Mode&0o010 != 0 && perm.Group != "" {
+		if _, ok := t.GroupByName(perm.Group); !ok {
+			return true // directory-service group: cannot prove non-membership
+		}
+		for _, m := range t.GroupMembers(perm.Group) {
+			if m == user {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // renameMatcher identifies a setuid binary that has been renamed away from its

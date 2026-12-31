@@ -788,3 +788,83 @@ func TestDynamicUserInvalidPrefixGetsGenericLabel(t *testing.T) {
 		t.Fatalf("an invalid unit prefix gets systemd's hashed _du name: %v %s", ex, reason)
 	}
 }
+
+// --- Cluster 4: Python interpreter library-path hijack via ExecStart ---
+
+func TestServicePythonWritableStdlibModule(t *testing.T) {
+	env := newEnv(t).
+		Mkdir("/usr/lib/python2.7", 0o755).
+		Write("/usr/lib/python2.7/os.py", 0o644, "# os\n").
+		Write("/usr/lib/python2.7/ftplib.py", 0o666, "# writable stdlib module\n").
+		Write("/opt/j.py", 0o644, "import ftplib\n")
+	unit(env, "py.service", "[Service]\nExecStart=/usr/bin/python2.7 /opt/j.py\n")
+	ex, reason := scan(env.Target())
+	if !ex || !strings.Contains(reason, "/usr/lib/python2.7/ftplib.py") {
+		t.Fatalf("service python stdlib hijack missed: %v %q", ex, reason)
+	}
+}
+
+func TestServicePythonUserEscalation(t *testing.T) {
+	env := newEnv(t).
+		Mkdir("/usr/lib/python2.7", 0o755).
+		Write("/usr/lib/python2.7/os.py", 0o644, "# os\n").
+		Write("/usr/lib/python2.7/ftplib.py", 0o666, "# writable\n").
+		Write("/opt/j.py", 0o644, "import ftplib\n")
+	unit(env, "py.service", "[Service]\nUser=svc\nExecStart=/usr/bin/python2.7 /opt/j.py\n")
+	ex, reason := scan(env.Target())
+	if !ex || !strings.Contains(reason, "-> svc") {
+		t.Fatalf("service python hijack to svc missed: %v %q", ex, reason)
+	}
+}
+
+func TestServicePythonFrozenModuleQuietOn312(t *testing.T) {
+	env := newEnv(t).
+		Mkdir("/usr/lib/python3.12", 0o755).
+		Write("/usr/lib/python3.12/os.py", 0o666, "# frozen on 3.12, writable but inert\n")
+	unit(env, "py.service", "[Service]\nExecStart=/usr/bin/python3.12 /opt/j.py\n")
+	if ex, reason := scan(env.Target()); ex && strings.Contains(reason, "/usr/lib/python3.12/os.py") {
+		t.Fatalf("frozen os.py on 3.12 must not be reported: %q", reason)
+	}
+}
+
+func TestServicePythonDirectShebangPy27(t *testing.T) {
+	env := newEnv(t).
+		Mkdir("/usr/lib/python2.7", 0o755).
+		Write("/usr/lib/python2.7/os.py", 0o644, "# os\n").
+		Write("/usr/lib/python2.7/ftplib.py", 0o666, "# writable stdlib module\n").
+		Write("/opt/app/job.py", 0o755, "#!/usr/bin/python2.7\nimport ftplib\n")
+	unit(env, "py.service", "[Service]\nExecStart=/opt/app/job.py\n")
+	ex, reason := scan(env.Target())
+	if !ex || !strings.Contains(reason, "/usr/lib/python2.7/ftplib.py") {
+		t.Fatalf("service direct python2.7 shebang missed writable ftplib.py: %v %q", ex, reason)
+	}
+}
+
+func TestServicePythonEnvShebangPy3AndFrozenQuiet(t *testing.T) {
+	env := newEnv(t).
+		Mkdir("/usr/bin", 0o755).
+		Mkdir("/usr/lib/python3.12", 0o755).
+		Write("/usr/lib/python3.12/os.py", 0o666, "# frozen on 3.12, writable but inert\n").
+		Write("/usr/lib/python3.12/ftplib.py", 0o666, "# writable stdlib module\n").
+		Write("/opt/app/job.py", 0o755, "#!/usr/bin/env python3\nimport ftplib\n")
+	env.Symlink(env.Path("/usr/bin/python3.12"), "/usr/bin/python3")
+	unit(env, "py.service", "[Service]\nExecStart=/opt/app/job.py\n")
+	ex, reason := scan(env.Target())
+	if !ex || !strings.Contains(reason, "/usr/lib/python3.12/ftplib.py") {
+		t.Fatalf("service env python3 shebang missed writable ftplib.py: %v %q", ex, reason)
+	}
+	if strings.Contains(reason, "/usr/lib/python3.12/os.py") {
+		t.Fatalf("frozen os.py on 3.12 via shebang must not be reported: %q", reason)
+	}
+}
+
+func TestServiceNonPythonShebangQuiet(t *testing.T) {
+	env := newEnv(t).
+		Mkdir("/usr/lib/python2.7", 0o755).
+		Write("/usr/lib/python2.7/os.py", 0o666, "# writable\n").
+		Write("/opt/app/run.sh", 0o755, "#!/bin/sh\necho hi\n")
+	unit(env, "sh.service", "[Service]\nExecStart=/opt/app/run.sh\n")
+	if ex, reason := scan(env.Target()); ex {
+		t.Fatalf("non-python shebang script must not trigger python findings: %s", reason)
+	}
+}

@@ -58,7 +58,11 @@ func scan(t probe.Target) (bool, string) {
 				Actor:    "root on any client that can mount it",
 				Gains:    "root",
 				Effect:   "write a root-owned setuid shell onto the share and run it on the server",
-				Command:  "mount -t nfs server:" + share + " /mnt && cp /bin/bash /mnt/rb && chmod +s /mnt/rb   # then on server: " + share + "/rb -p",
+				Command:  "export with root_squash (remove no_root_squash) in " + exportsFile,
+				Exploit:  "mount -t nfs server:" + share + " /mnt && cp /bin/bash /mnt/rb && chmod +s /mnt/rb   # then on server: " + share + "/rb -p",
+				// The precondition is the export entry's options, not the share
+				// directory's mode, so show the export rather than the default `namei -l`.
+				Confirm: "showmount -e localhost 2>/dev/null; grep " + probe.ShellQuote(share) + " " + probe.ShellQuote(exportsFile),
 			})
 		}
 	}

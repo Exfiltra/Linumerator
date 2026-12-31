@@ -60,6 +60,63 @@ the script sets itself. "Shell script" means a `.sh` name or a `#!` line naming
 `sh`/`bash`/`dash`/`ash`/`ksh`/`zsh` (`isShellScript`). Only one hop: a script called
 by that script is not followed, and a binary target is not parsed.
 
+Three further finding kinds cover supply-chain and interpreter escalations
+(`pythonFindings`, `gitPullFindings`, `globConsumerFindings`):
+
+6. **Python interpreter library-path hijack** (`pythonFindings` → shared
+   `probe.Target.PythonHijackFindings`). When a job runs a Python interpreter on a
+   script — either directly via a `python*` command (including relative script paths
+   resolved against a leading `cd`, skipping `-c`/`-m` inline runs and value-taking
+   options `-W`/`-X`/`-Q`/`--check-hash-based-pycs`) or via an executable script whose
+   `#!` shebang names CPython (directly or via `env`, read from the first 256 bytes) —
+   the script's loadable modules are inspected: a writable stdlib module file
+   the interpreter loads (the script's own top-level `import`s plus the startup set
+   `os`, `site`, `codecs`, …), a writable `.pth` file in a site directory (its
+   `import` lines run at interpreter startup), and a writable `sys.path` directory
+   (stdlib or site-packages) where a module or `.pth` can be planted. FriendZone
+   (`/usr/lib/python2.7/os.py`), Symfonos 3 (`ftplib.py`). **Version-gated:** CPython
+   3.11 deep-froze the startup modules (`os`, `site`, `codecs`, `abc`, `stat`,
+   `posixpath`, `genericpath`, `io`, `importlib`, …); on 3.11+ their on-disk `.py` is
+   not loaded, so writing it is inert and is **not** reported (verified on
+   python 3.12: a writable `os.py` had no effect, while `ftplib.py` did). On
+   python 2 and 3.0–3.10 they are file-based and are reported. The interpreter version
+   is read from the program's name or its symlink target; an undetermined version
+   reports nothing. See `checks/probe/interpimports.go`.
+7. **git supply chain** (`gitPullFindings`). A job that runs `git pull`/`merge`/
+   `checkout`/`rebase`/`clone`/`fetch` in a repository (the job's working directory, or `git -C
+   <dir>`) whose `.git` the actor can tamper with: a writable **and executable** hook
+   that the subcommand runs (git runs only executable hooks, and a non-owner cannot set
+   the execute bit — VM-verified), a writable hooks **directory** where a new executable
+   hook can be planted, or a writable `.git/config` whose `core.hooksPath` /
+   `core.fsmonitor` runs a command on the next git operation. Hunit, Bitlab.
+   **`git fetch`** runs exactly one hook, `reference-transaction`, and only on git
+   >= 2.28 when the fetch updates refs (VM-verified on CentOS Stream 10, git 2.52: a root
+   `git fetch` ran a planted `reference-transaction` hook as `uid=0`). For fetch only that
+   hook (or a plantable hooks directory, with `reference-transaction` as the planted
+   name) is reported; a writable `post-merge` is not a fetch path. The host git version is
+   read with `t.Command("git", "--version")`: below 2.28 the hook analysis is skipped
+   (the writable-config path still applies); if the version is unreadable the finding is
+   kept as **LOW unconfirmed** naming the 2.28 requirement.
+   **safe.directory gate:** git >= 2.35.2 (CVE-2022-24765) refuses to run in a repo whose
+   `.git` is owned by another user, so the hooks never fire. When `.git` is owned by root
+   or the victim there is no refusal and the finding holds on every git version; otherwise
+   it is reported **LOW unconfirmed** on a modern or unreadable git (`t.Command("git",
+   "--version")`).
+8. **Glob / directory execute-consumers** (`globConsumerFindings`). A job that runs an
+   allowlisted program which **executes the content** of files it is given — `gnuplot`
+   (`.plt` `system()`/`load`), `run-parts` (every script in a directory),
+   `ansible-playbook` (a playbook's tasks), or a shell (`sh`/`bash`/…, the matched
+   script) — over a glob or a directory the actor can create files in. For shells,
+   leading options are scanned up to `--`/`-` (skipping value-taking `-o`, `+o`, `-O`,
+   `+O`, `--rcfile`, `--init-file`); `-c` or `-s` (including clustered/attached short
+   flags such as `-ec`/`-xc`) returns no finding, and only the **first** positional
+   operand is inspected (subsequent operands are `$1..$N` arguments, not executed by
+   the shell). Root resolves the
+   glob with DAC override, so even a write-only (`-wx`) directory is enough: the actor
+   needs only create access (`t.Writers`, write+search). Topology (`gnuplot
+   /opt/gnuplot/*.plt`), Inject (`ansible-playbook` over a group-writable dir). Data-only
+   readers (`cat`, `grep`, `tar`-as-data) are deliberately not in the allowlist.
+
 **Run-as victim rules.** `/etc/crontab` and `/etc/cron.d` jobs run as the user named
 in the 6th column; a spool job runs as the user its file is named after; a run-parts
 script runs as root. Every finding carries `Gains = <that user>`, so a
@@ -92,7 +149,7 @@ The wildcard finding sets `Sev: probe.SevHigh` explicitly (`cron.go`, `wildcardF
 | A **sticky** parent directory owned by root or by the job's user (`/tmp`, `1777 root:root`) for the replaceable-script finding | `ReplaceableFor` |
 | The parent-directory finding when the file itself is already writable | `jobFindings` (`continue` after finding 2) |
 | Following a script that is itself attacker-writable (it is reported directly) | `nestedFindings` |
-| Relative commands when the crontab sets no `PATH=` (that is T-16's default-path job) | `pathHijackFindings` |
+| Relative commands when the crontab sets no `PATH=` (that is T-15's default-path job) | `pathHijackFindings` |
 | The default search dirs `/usr/local/sbin`, `/usr/local/bin`, `/usr/sbin`, `/usr/bin`, `/sbin`, `/bin` inside a custom `PATH` | `systemPathDirs` |
 | Shell builtins (`cd`, `echo`, `test`, `[`, `true`, `false`, `:`, `read`), inline `VAR=` assignments, and tokens that are not plausible program names | `shellBuiltins`, `plausibleCommandName` |
 | Globs that cannot inject an option: quoted (`'*'`) or with a literal prefix (`foo*`, `/var/www/*`) | `firstValueCharIsUnquotedGlob` |
@@ -105,6 +162,12 @@ The wildcard finding sets `Sev: probe.SevHigh` explicitly (`cron.go`, `wildcardF
 | Any writable mode on a read-only mount | `probe.Target.Writers` (`MountOf(...).ReadOnly()`) |
 | **A writable `/etc/crontab` or `/etc/cron.d/*` file, and its jobs, when the file is not owned by root or is group-/world-writable** — cron refuses it (`WRONG FILE OWNER` / `INSECURE MODE` / `BAD FILE MODE`) and never runs it, so neither the file-write nor its jobs are a path (`systemCrontab`, `probe.TrustRootOnly`). The scripts a *trusted* crontab's jobs run are still checked. | VM-verified (Ubuntu, CentOS, Kali, AlmaLinux) |
 | **A group- or world-writable per-user spool crontab, and its jobs** — cron requires mode `0600` and skips anything looser, so a non-owner can never write a spool crontab that runs (`spoolCrontabs`, `mode & 0o022`). | same |
+| **A stdlib Python module frozen on the host's interpreter version** (`os`, `site`, `codecs`, … on CPython 3.11+) — the on-disk `.py` is not loaded, so writing it is inert | `probe.pythonFrozenIn311Plus` + version gate (VM-verified on python 3.12) |
+| **A Python interpreter whose version cannot be determined** — no sys.path layout can be derived, so nothing is reported rather than guessed | `probe.Target.pythonVersion` |
+| **A writable but non-executable existing git hook** — git runs only executable hooks and a non-owner cannot set the execute bit | `gitPullFindings` (`perm.Mode&0o111`) (VM-verified) |
+| **A git repo whose `.git` is owned by the actor on git >= 2.35.2 (or unknown)** — safe.directory refuses it, so it is reported LOW unconfirmed, not asserted | `gitPullFindings`, `gitRefusesDubiousOwnership` |
+| **A data-only consumer over a writable glob/directory** (`cat`, `grep`, `tar` as data, …) — the content is read, not executed | `execConsumers` allowlist |
+| **Shell `-c`/`-s` inline/stdin commands and `$1..$N` data arguments** (e.g. `sh -c 'rm -f /tmp/*.tmp'`, `bash /opt/noop.sh /var/tmp/*.log`) — not script-file operands executed by the shell | `shellScriptOperand`, `globConsumerFindings` |
 
 ## Expected output
 
@@ -123,7 +186,8 @@ non-writable `/opt`:
       severity: CRITICAL
       effect: is run by a cron job as root (/etc/cron.d/backup)
       who:    any user on the system -> root
-      abuse:  echo 'cp /bin/bash /tmp/rb; chmod +s /tmp/rb' >> /opt/backup.sh   # runs as root
+      abuse:  restrict write access: chown root:root /opt/backup.sh && chmod go-w /opt/backup.sh (or remove it)
+      exploit:  echo 'cp /bin/bash /tmp/rb; chmod +s /tmp/rb' >> /opt/backup.sh   # runs as root
 ```
 
 Summary line and confirmed-findings block:
@@ -136,7 +200,8 @@ true   T-07   Writable crontab entries and scripts
   T-07 /opt/backup.sh is writable by any user on the system (0777 root:root) -> is run by a cron job as root (/etc/cron.d/backup)
   T-07 severity: CRITICAL
   T-07 who:     any user on the system -> root
-  T-07 abuse:   echo 'cp /bin/bash /tmp/rb; chmod +s /tmp/rb' >> /opt/backup.sh   # runs as root
+  T-07 abuse:   restrict write access: chown root:root /opt/backup.sh && chmod go-w /opt/backup.sh (or remove it)
+  T-07 exploit:   echo 'cp /bin/bash /tmp/rb; chmod +s /tmp/rb' >> /opt/backup.sh   # runs as root
        see docs/T-07-writable-cron.md
 ```
 
@@ -152,7 +217,8 @@ Input — `/etc/cron.d/dirjob` containing `* * * * * root /opt/pub/backup.sh`, w
       severity: CRITICAL
       effect: replace the script via its writable directory (it is run by a cron job as root via /etc/cron.d/dirjob)
       who:    any user on the system -> root
-      abuse:  mv /opt/pub/backup.sh /opt/pub/backup.sh.orig; printf '#!/bin/sh\ncp /bin/bash /tmp/rb; chmod +s /tmp/rb\n' > /opt/pub/backup.sh; chmod +x /opt/pub/backup.sh   # runs as root
+      abuse:  restrict write access to /opt/pub: chown root:root /opt/pub && chmod go-w /opt/pub
+      exploit:  mv /opt/pub/backup.sh /opt/pub/backup.sh.orig; printf '#!/bin/sh\ncp /bin/bash /tmp/rb; chmod +s /tmp/rb\n' > /opt/pub/backup.sh; chmod +x /opt/pub/backup.sh   # runs as root
 ```
 
 (The `\n` sequences are printed literally — the command is a `printf` format string.)
@@ -169,7 +235,8 @@ true   T-07   Writable crontab entries and scripts
   T-07 /opt/pub/backup.sh sits in directory /opt/pub writable by any user on the system (0777 root:root) -> replace the script via its writable directory (it is run by a cron job as root via /etc/cron.d/dirjob)
   T-07 severity: CRITICAL
   T-07 who:     any user on the system -> root
-  T-07 abuse:   mv /opt/pub/backup.sh /opt/pub/backup.sh.orig; printf '#!/bin/sh\ncp /bin/bash /tmp/rb; chmod +s /tmp/rb\n' > /opt/pub/backup.sh; chmod +x /opt/pub/backup.sh   # runs as root
+  T-07 abuse:   restrict write access to /opt/pub: chown root:root /opt/pub && chmod go-w /opt/pub
+  T-07 exploit:   mv /opt/pub/backup.sh /opt/pub/backup.sh.orig; printf '#!/bin/sh\ncp /bin/bash /tmp/rb; chmod +s /tmp/rb\n' > /opt/pub/backup.sh; chmod +x /opt/pub/backup.sh   # runs as root
        see docs/T-07-writable-cron.md
 ```
 
@@ -185,7 +252,8 @@ Input — `/etc/cron.d/backup` containing
       severity: HIGH
       effect: craft filenames that tar reads as options (argument injection) -> run a command as root
       who:    any user on the system -> root
-      abuse:  touch -- ./--checkpoint=1 './--checkpoint-action=exec=sh pwn.sh'; echo 'cp /bin/bash /tmp/rb; chmod +s /tmp/rb' > pwn.sh   # in /var/www; runs as root
+      abuse:  pin paths and end option parsing in the cron command (e.g. tar ... -- ./*), or remove non-root write access to /var/www
+      exploit:  touch -- ./--checkpoint=1 './--checkpoint-action=exec=sh pwn.sh'; echo 'cp /bin/bash /tmp/rb; chmod +s /tmp/rb' > pwn.sh   # in /var/www; runs as root
 ```
 
 ```text
@@ -196,12 +264,14 @@ true   T-07   Writable crontab entries and scripts
   T-07 /etc/cron.d/backup cron job as root runs 'tar' over an unquoted leading wildcard in /var/www (writable by any user on the system, 0777 root:root): cd /var/www && tar czf /root/bak.tgz * -> craft filenames that tar reads as options (argument injection) -> run a command as root
   T-07 severity: HIGH
   T-07 who:     any user on the system -> root
-  T-07 abuse:   touch -- ./--checkpoint=1 './--checkpoint-action=exec=sh pwn.sh'; echo 'cp /bin/bash /tmp/rb; chmod +s /tmp/rb' > pwn.sh   # in /var/www; runs as root
+  T-07 abuse:   pin paths and end option parsing in the cron command (e.g. tar ... -- ./*), or remove non-root write access to /var/www
+  T-07 exploit:   touch -- ./--checkpoint=1 './--checkpoint-action=exec=sh pwn.sh'; echo 'cp /bin/bash /tmp/rb; chmod +s /tmp/rb' > pwn.sh   # in /var/www; runs as root
        see docs/T-07-writable-cron.md
 ```
 
-For a non-`tar` tool the `abuse:` line is descriptive instead, e.g.
-`create files named like '-e / --rsync-path' in /var/www so rsync reads them as options; runs as root`.
+For a non-`tar` tool (`rsync`, `zip`, `7z`, `chown`, `chmod`) no single flag works
+unconditionally, so no `exploit:` line is fabricated and the option example is named in
+`effect:` instead (e.g. `craft filenames (e.g. '-e / --rsync-path') in /var/www …`).
 
 ### The other two finding shapes
 
@@ -209,7 +279,7 @@ Same block layout, different evidence/effect:
 
 - **Writable crontab file** — `[!] /etc/crontab is writable by any user on the system (0666 root:root)`,
   `effect: add a cron job that runs as root`,
-  `abuse:  echo '* * * * * root cp /bin/bash /tmp/rb; chmod +s /tmp/rb' >> /etc/crontab`, severity CRITICAL.
+  `exploit:  echo '* * * * * root cp /bin/bash /tmp/rb; chmod +s /tmp/rb' >> /etc/crontab`, severity CRITICAL.
   A spool crontab uses `effect: add a cron job that runs as <user>` and the
   user-format exploit line (`echo '* * * * * cp …' >> /var/spool/cron/crontabs/<user>`,
   or the `tabs/<user>` / `<user>` path on SUSE / RHEL), severity HIGH for a non-root user.
@@ -218,7 +288,7 @@ Same block layout, different evidence/effect:
   `collect.sh` calls bare `tar` and `/home/alice/bin` is `0755 alice:alice`:
   `[!] /etc/cron.d/logcollect -> /opt/scripts/collect.sh cron job as root runs relative command 'tar' with PATH entry /home/alice/bin writable by its owner alice (0755 alice:alice)`,
   `effect: plant 'tar' in /home/alice/bin so cron resolves and runs it as root`,
-  `abuse:  printf '#!/bin/sh\ncp /bin/bash /tmp/rb; chmod +s /tmp/rb\n' > /home/alice/bin/tar; chmod +x /home/alice/bin/tar   # runs as root`,
+  `exploit:  printf '#!/bin/sh\ncp /bin/bash /tmp/rb; chmod +s /tmp/rb\n' > /home/alice/bin/tar; chmod +x /home/alice/bin/tar   # runs as root`,
   severity CRITICAL. For a direct (non-nested) hijack the `Path` is just the crontab
   file, with no ` -> <script>` suffix.
 
@@ -251,6 +321,11 @@ error  T-07   Writable crontab entries and scripts
 ```
 
 ## Confirm by hand
+
+The scanner prints a per-finding `confirm:` line: `namei -l <path>`, which lists the mode and
+owner of every component on the way to the target — confirming its writability and the
+searchability of each parent directory (reachability) in one command.
+
 
 ```sh
 cat /etc/crontab; ls -l /etc/cron.d/ /etc/cron.{hourly,daily,weekly,monthly}/
@@ -304,10 +379,21 @@ a directory no unprivileged user can write.
   the same job can produce a directory finding and a nested PATH finding.
 - **Spool user names are trusted.** Any regular file in `/var/spool/cron` is treated
   as a crontab for an account of that name, even if no such account exists.
+- **Python imports are top-level and textual.** Only unindented `import`/`from`
+  statements are parsed (not imports inside functions or `importlib`), and only stdlib
+  module files are resolved for the writable-module finding; a writable module in
+  site-packages is caught only through the writable-site-directory finding.
+  `PYTHONPATH` (a runtime env var) is not modelled. Perl `@INC` and Ruby `$LOAD_PATH`
+  are out of scope.
+- **git `cd` tracking is shell-naive** (as for the wildcard check), and a `--work-tree`
+  separate from `--git-dir` is not modelled; the repo is the `cd`/`-C` directory.
+- **Glob expansion directory is approximate.** A pattern with a glob in an intermediate
+  component (`a/*/b`) resolves to the longest fixed prefix's directory, which may differ
+  from the real expansion directories.
 
 ## Tests
 
-`cron_test.go` (43 test functions):
+`cron_test.go` (63 test functions):
 
 | Test | What it pins |
 |---|---|
@@ -350,7 +436,32 @@ a directory no unprivileged user can write.
 | `TestNestedScriptResetsPathNotFlagged` | script setting a safe `PATH=` suppresses it |
 | `TestNestedBinaryTargetNotFollowed` | an ELF target is not parsed |
 | `TestWritableScriptNotAlsoFollowed` | a writable script is reported, not followed |
-| `TestRelativeCommandWithDefaultPathNotFlagged` | no custom `PATH=` → T-16's job |
+| `TestRelativeCommandWithDefaultPathNotFlagged` | no custom `PATH=` → T-15's job |
 | `TestBuiltinWithWritablePathNotFlagged` | `cd` is not PATH-resolved |
 | `TestCronRedirectAndDataArgsNotExecutables` | group-writable data operand and redirect target ignored |
 | `TestCronWrapperAndInterpreterTargetsStillCaught` | `timeout`/`nice`/`flock`/`env bash`/`sudo -u` targets still found |
+| `TestCronPythonWritableStdlibModule` | a root cron python job + writable stdlib module → reported |
+| `TestCronPythonCleanStdlibQuiet` | a read-only stdlib module imported by the job → clean |
+| `TestCronGitPullWritableHook` | `git -C repo pull` + writable+exec `post-merge` → reported |
+| `TestCronGitFetchDoesNotReportHook` | `git fetch` (no merge hook) → clean |
+| `TestCronGitPullWritableConfig` | writable `.git/config` → reported (hooksPath/fsmonitor) |
+| `TestCronGitPullNonExecHookNotReported` | writable but non-executable hook → clean |
+| `TestCronGitPullWritableHooksDir` | writable hooks directory → reported (plant a new hook) |
+| `TestCronGnuplotGlobWritableDir` | `gnuplot dir/*.plt` over a `0777` dir → reported |
+| `TestCronRunPartsWritableDir` | `run-parts dir` over a `0777` dir → reported |
+| `TestCronGlobNonWritableDirClean` | `gnuplot` over a `0755` dir → clean |
+| `TestCronDataConsumerNotFlagged` | `cat dir/*.log` (data-only) over a `0777` dir → clean |
+| `TestCronShellInlineAndDataArgGlobsQuiet` | `sh -c`/`bash -ec`/`-xc`/`-s`/`-o`/`+o`/`--rcfile` and `bash script.sh /var/tmp/*.log` → clean |
+| `TestCronShellFirstPositionalGlobReported` | `bash /opt/scripts/*.sh` (plain, with data arg, after `--`/`-euo pipefail`/`-onoclobber`/`--init-file`) → reported |
+| `TestCronGnuplotGlobAfterOtherArgStillReported` | `gnuplot` keeps checking later non-option operands |
+| `TestCronPythonRelativeScriptAfterCd` | `cd /opt/app && python3 job.py` resolves relative script → writable `ftplib.py` reported |
+| `TestCronPythonRelativeScriptWithOptionsAndInlineQuiet` | `python2.7 -W once job.py` reported; `python3.12 -c '...' job.py` quiet |
+| `TestCronPythonDirectShebangPy27` | direct `#!/usr/bin/python2.7` script → writable `ftplib.py` reported |
+| `TestCronPythonEnvShebangPy3` | `#!/usr/bin/env python3` script → writable `ftplib.py` reported |
+| `TestCronPythonRelativeShebangAfterCd` | `cd /opt/app && ./job.py` shebang script → writable `ftplib.py` reported |
+
+Shared-helper tests live in `checks/probe/interpimports_internal_test.go`
+(`TestParsePythonImports`, `TestPythonVersion*`, `TestWritableStdlibModuleReported`,
+`TestFrozenModuleNotReportedOn312`, `TestStartupModuleReportedOnPy2`,
+`TestWritablePthReported`, `TestWritableSiteDirReported`, `TestCleanPythonLayoutQuiet`,
+`TestNonPythonAndUnknownVersionQuiet`).

@@ -87,7 +87,7 @@ func scan(t probe.Target) (bool, string) {
 		}
 
 		if finding, writable := t.Writable(perm, db.effect); writable {
-			finding.Command = db.writeCmd
+			finding.Exploit = db.writeCmd
 			findings = append(findings, finding)
 			continue
 		}
@@ -111,6 +111,7 @@ func scan(t probe.Target) (bool, string) {
 		}
 	}
 
+	findings = append(findings, scanShadowBackups(t)...)
 	findings = append(findings, scanPasswdContents(t)...)
 	findings = append(findings, scanGroupContents(t)...)
 
@@ -121,15 +122,13 @@ func scan(t probe.Target) (bool, string) {
 func hashReadExposure(t probe.Target, perm probe.Permission) (probe.Finding, bool) {
 	// A hash store (live or backup copy) readable by any user, or by a non-admin, non-shadow group
 	// with confirmed unprivileged members, hands its hashes to that audience.
-	// Membership in the dedicated "shadow" group is reported by T-15. Reading
+	// Membership in the dedicated "shadow" group is reported by T-14. Reading
 	// also needs search permission on every directory on the way (Reach).
 	var a probe.Audience
 	if perm.Mode&0o004 != 0 {
 		a.World = true
-	} else if perm.Mode&0o040 != 0 && perm.Group != "" && perm.Group != "root" && perm.Group != "shadow" {
-		if confers, known := t.GroupConfersAccess(perm.Group, "root"); confers && known {
-			a.Group = perm.GroupNameOrDefault()
-		}
+	} else {
+		a.Group = hashReaderGroup(t, perm)
 	}
 	r, readable := t.Reach(perm.Path, a, "root")
 	if !readable {
@@ -142,13 +141,15 @@ func hashReadExposure(t probe.Target, perm probe.Permission) (probe.Finding, boo
 	if r.Limit != "" {
 		evidence += "; " + r.Limit
 	}
+	evidence += unresolvedGroupNote(t, a.Group)
 	return probe.Finding{
 		Path:     perm.Path,
 		Evidence: evidence,
 		Actor:    r.Scope,
 		Gains:    "root (after cracking a hash offline)",
 		Effect:   "collect every password hash on the host for offline cracking",
-		Command:  "cp " + perm.Path + " /tmp/h; john /tmp/h   # or hashcat -m 1800",
+		Command:  "chmod 0600 " + perm.Path + " && chown root:root " + perm.Path + "   # portable: RHEL has no shadow group",
+		Exploit:  "cp " + perm.Path + " /tmp/h; john /tmp/h   # or hashcat -m 1800",
 	}, true
 }
 
@@ -198,7 +199,9 @@ func scanPasswdContents(t probe.Target) []probe.Finding {
 				Actor:    "account " + name + " (or anyone who compromises it)",
 				Gains:    "root",
 				Effect:   "log in or run processes with UID 0 under a non-root account name (" + name + ")",
-				Command:  "awk -F: '$3==0' /etc/passwd   # investigate extra UID 0 account '" + name + "'",
+				Command:  "remove the UID 0 alias '" + name + "' (give it a non-zero UID), or justify and document it",
+				Confirm:  "awk -F: '$3==0' /etc/passwd   # lists every UID 0 account; '" + name + "' should not be there",
+				Exploit:  "su - " + name + "   # any shell as " + name + " runs with UID 0 (root-equivalent)",
 				Sev:      sev,
 			})
 		}
@@ -222,7 +225,9 @@ func scanPasswdContents(t probe.Target) []probe.Finding {
 				Actor:    "any user on the system",
 				Gains:    gains,
 				Effect:   "authenticate as " + name + " with no password",
-				Command:  "su - " + name + "   # authenticates without a password",
+				Command:  "lock the account (passwd -l " + name + ") or set a password hash",
+				Confirm:  "awk -F: '$2==\"\"' /etc/passwd   # the account with an empty password field",
+				Exploit:  "su - " + name + "   # authenticates without a password",
 				Sev:      sev,
 			})
 			continue
@@ -242,7 +247,9 @@ func scanPasswdContents(t probe.Target) []probe.Finding {
 				Actor:    readActor,
 				Gains:    gains,
 				Effect:   "read password hash for '" + name + "' directly from /etc/passwd and crack it offline",
-				Command:  "awk -F: '$1==\"" + name + "\"' /etc/passwd > /tmp/pw && john /tmp/pw   # fix: pwconv",
+				Command:  "pwconv   # move the hash out of world-readable /etc/passwd into /etc/shadow, then rotate it",
+				Confirm:  "awk -F: '$2!=\"\" && $2!=\"x\" && $2!~/^[!*]/' /etc/passwd   # account line carrying an inline password hash",
+				Exploit:  "awk -F: '$1==\"" + name + "\"' /etc/passwd > /tmp/pw && john /tmp/pw   # crack the hash offline",
 				Sev:      sev,
 			})
 		}
@@ -294,7 +301,9 @@ func scanGroupContents(t probe.Target) []probe.Finding {
 			Actor:    readActor,
 			Gains:    "group " + groupName + " (after cracking group hash offline)",
 			Effect:   "crack group password hash from /etc/group and join group '" + groupName + "' via newgrp",
-			Command:  "awk -F: '$1==\"" + groupName + "\"' /etc/group > /tmp/grp && john /tmp/grp   # then: newgrp " + groupName + " (fix: grpconv)",
+			Command:  "grpconv   # move the hash out of world-readable /etc/group into /etc/gshadow, then rotate it",
+			Confirm:  "awk -F: '$2!=\"\" && $2!=\"x\" && $2!~/^[!*]/' /etc/group   # group line carrying a password hash",
+			Exploit:  "awk -F: '$1==\"" + groupName + "\"' /etc/group > /tmp/grp && john /tmp/grp   # crack it offline, then: newgrp " + groupName,
 			Sev:      sev,
 		})
 	}
@@ -343,10 +352,8 @@ func fileReadActor(t probe.Target, filePath string) (string, bool) {
 	var a probe.Audience
 	if perm.Mode&0o004 != 0 {
 		a.World = true
-	} else if perm.Mode&0o040 != 0 && perm.GID != 0 && perm.Group != "" && perm.Group != "root" {
-		if confers, known := t.GroupConfersAccess(perm.Group, "root"); confers && known {
-			a.Group = perm.GroupNameOrDefault()
-		}
+	} else {
+		a.Group = readerGroup(t, perm)
 	}
 	if !a.World && a.Group == "" && perm.UID != 0 && perm.Owner != "" && perm.Owner != "root" {
 		a.Owner = perm.Owner
@@ -356,4 +363,44 @@ func fileReadActor(t probe.Target, filePath string) (string, bool) {
 		return "", false
 	}
 	return r.Scope, true
+}
+
+// readerGroup is the owning group of perm when its read bit hands the file to
+// someone who is not already root: not the root group (gid 0), and a group that
+// either has an unprivileged member or cannot be resolved from the local files.
+// A gid absent from /etc/group is KEPT (rendered "gid N"): it is typically an
+// LDAP/SSSD group whose members the local files cannot list, and dropping it hid
+// a 0640 root:<LDAP group> /etc/shadow (VM-verified 2026-12-31 on AlmaLinux 9.6:
+// both an LDAP user and a local user with the LDAP group as a supplementary group
+// read root's hash). "" means no group reader.
+func readerGroup(t probe.Target, perm probe.Permission) string {
+	if perm.Mode&0o040 == 0 || perm.GID == 0 {
+		return ""
+	}
+	g := perm.GroupNameOrDefault()
+	if confers, known := t.GroupConfersAccess(g, "root"); !known || confers {
+		return g
+	}
+	return ""
+}
+
+// hashReaderGroup is readerGroup for a password-hash store, minus the dedicated
+// "shadow" group, whose membership T-14 reports.
+func hashReaderGroup(t probe.Target, perm probe.Permission) string {
+	if g := readerGroup(t, perm); g != "shadow" {
+		return g
+	}
+	return ""
+}
+
+// unresolvedGroupNote explains a reader group the local files cannot resolve, so
+// the auditor knows to check its membership with getent.
+func unresolvedGroupNote(t probe.Target, group string) string {
+	if group == "" {
+		return ""
+	}
+	if _, ok := t.GroupByName(group); ok {
+		return ""
+	}
+	return "; the group is not in /etc/group (directory service such as LDAP/SSSD) - list its members with: getent group " + strings.TrimPrefix(group, "gid ")
 }

@@ -3,7 +3,9 @@ package sudorules
 import (
 	"path"
 	"sort"
+	"strconv"
 	"strings"
+	"syscall"
 
 	"linumerator/checks/pkg/gtfobins"
 	"linumerator/checks/probe"
@@ -21,8 +23,16 @@ func CheckPreload() (bool, string) { return scanPreload(probe.System()) }
 func scanSudo(t probe.Target) (bool, string) {
 	policy := Parse(t)
 	if !policy.Readable {
+		// Password-gated sudo (Payday): the sudoers file is unreadable and
+		// "sudo -n -l" needs a password, so no passwordless rule can be confirmed.
+		// Note the admin-group concept as context only - membership of
+		// sudo/wheel/admin means sudo likely works but requires a password, which
+		// is NOT a passwordless escalation and is never reported as a finding
+		// (LESSONS-LEARNED section 3).
 		return probe.Unavailable("/etc/sudoers is not readable and 'sudo -n -l' gave nothing" +
-			" (it needs a password, or sudo is unavailable); run as root, or run 'sudo -l' by hand")
+			" (it needs a password, or sudo is unavailable); run as root, or run 'sudo -l' by hand." +
+			" If the current account is in sudo/wheel/admin, sudo likely works but is password-gated;" +
+			" that is not a passwordless escalation - confirm it interactively")
 	}
 
 	findings := sudoersExposureFindings(t)
@@ -44,14 +54,21 @@ func scanSudo(t probe.Target) (bool, string) {
 					// ALL grant or a writable-binary finding, where the attacker chooses
 					// the program and needs no exec of their own.
 					noExec := effectiveNoExec(t, policy, u, cmnd)
-					caps := commandCaps(t, cmnd.Spec, victim, noExec)
+					caps := commandCapsFor(t, u, cmnd.Spec, victim, noExec)
+					if len(caps) == 0 && !noExec {
+						// A readable sudo-permitted shell script that calls a relative
+						// command, when the invoker controls PATH (no secure_path and PATH
+						// kept, or setenv), is a PATH hijack (Previse, pathenv.go). Only reached when the command is not otherwise a
+						// break-out or a writable target, and not blocked by NOEXEC.
+						caps = relativeCommandCaps(t, policy, u, cmnd, victim)
+					}
 					if len(caps) == 0 {
 						continue
 					}
-					for _, actor := range actors(t, []string{u}, victim) {
+					for _, actor := range actors(t, policy, []string{u}, victim, cmnd.NoPasswd) {
 						findings = append(findings, probe.Finding{
 							Path:         policy.Source,
-							Evidence:     evidence(actor, cmnd.Spec, victim, rule.NoPasswd),
+							Evidence:     evidence(actor, cmnd.Spec, victim, cmnd.NoPasswd),
 							Actor:        actor,
 							Gains:        victim,
 							Capabilities: caps,
@@ -61,10 +78,28 @@ func scanSudo(t probe.Target) (bool, string) {
 			}
 		}
 	}
+	// Git-hook escalation (sudo git pull/merge/checkout/...): a separate pass, so
+	// it can set its own severity (LOW when git's safe.directory check makes it
+	// unconfirmed) rather than going through the capability model.
+	findings = append(findings, gitHookFindings(t, policy)...)
+
 	if len(findings) == 0 && policy.Partial {
 		return probe.Unavailable(partialMsg)
 	}
+	stampSudoConfirm(findings, policy.Source)
 	return probe.Verdict(t.Report(dedupeAndSort(findings)))
+}
+
+// stampSudoConfirm gives the rule-based findings (those anchored on the sudoers
+// source, not a writable file) a confirm command the invoking account can run to
+// see the grant for itself. The writable-sudoers finding keeps the default
+// `namei -l`, because there the file's mode IS the precondition.
+func stampSudoConfirm(findings []probe.Finding, source string) {
+	for i := range findings {
+		if findings[i].Confirm == "" && findings[i].Path == source {
+			findings[i].Confirm = "sudo -n -l   # lists the commands this account may run, and as whom"
+		}
+	}
 }
 
 // partialMsg explains an "error" verdict when only readable drop-ins were
@@ -91,22 +126,24 @@ func scanPreload(t probe.Target) (bool, string) {
 		// variable and, if so, by which route (for the evidence) and into which
 		// command (the example to run).
 		for _, u := range rule.Users {
-			cmnd, why, ok := preloadVector(t, policy, u, rule)
-			if !ok {
-				continue
-			}
-			for _, victim := range victims(rule) {
-				for _, actor := range actors(t, []string{u}, victim) {
-					findings = append(findings, probe.Finding{
-						Path:     policy.Source,
-						Evidence: actor + " may run a command as " + victim + ", and " + why,
-						Actor:    actor,
-						Gains:    victim,
-						Effect:   "load a crafted library into such a command and run code as " + victim,
-						Command:  preloadHook + "; sudo " + runAsFlag(victim) + "LD_PRELOAD=/tmp/hook.so " + cmnd,
-					})
+			if cmnd, why, ok := preloadVector(t, policy, u, rule); ok {
+				for _, victim := range victims(rule) {
+					for _, actor := range actors(t, policy, []string{u}, victim, rule.NoPasswd) {
+						findings = append(findings, probe.Finding{
+							Path:     policy.Source,
+							Evidence: actor + " may run a command as " + victim + ", and " + why,
+							Actor:    actor,
+							Gains:    victim,
+							Effect:   "load a crafted library into such a command and run code as " + victim,
+							Command:  "remove LD_PRELOAD from env_keep (and any Defaults setenv / SETENV: tag) for this rule, or drop the rule",
+							Exploit:  preloadHook + "; sudo " + runAsFlag(victim) + "LD_PRELOAD=/tmp/hook.so " + cmnd,
+						})
+					}
 				}
 			}
+			// The interpreter variables (PYTHONPATH, PERL5LIB, ...): reported only
+			// when a permitted command actually runs the matching interpreter.
+			findings = append(findings, interpVarFindings(t, policy, u, rule)...)
 		}
 	}
 	if len(findings) == 0 {
@@ -115,6 +152,7 @@ func scanPreload(t probe.Target) (bool, string) {
 		}
 		return false, "Not exploitable"
 	}
+	stampSudoConfirm(findings, policy.Source)
 	return probe.Verdict(t.Report(dedupeAndSort(findings)))
 }
 
@@ -278,9 +316,30 @@ func victims(rule Rule) []string {
 }
 
 // actors turns a rule's user list into the audiences that actually gain the
-// victim's privileges: the victim itself, root and admin groups are excluded.
-func actors(t probe.Target, users []string, victim string) []string {
+// victim's privileges: the victim itself, root and UID-0 accounts are excluded.
+//
+// Admin-group members (sudo/wheel/admin/root, explicit or primary GID) are
+// excluded only when the grant adds nothing they do not already have. Their own
+// "ALL" grant normally needs their password, so a password-required grant is
+// nothing new; but a NOPASSWD grant of a break-out or writable command is a
+// passwordless root path for them, unless they already hold a NOPASSWD grant of
+// ALL commands as root (VM-confirmed 2026-12-31: `sudo -n find ... -exec id -u`
+// gave 0 while `sudo -n id` asked for a password). noPasswd is whether THIS
+// grant needs no password.
+func actors(t probe.Target, policy Policy, users []string, victim string, noPasswd bool) []string {
 	admins := t.AdminUsers() // sudo/wheel/admin/root members (explicit + primary GID)
+	nothingNew := func(u string) bool {
+		if !admins[u] {
+			return false
+		}
+		if hasAllAsRoot(t, policy, u, true) {
+			return true // already passwordless root for anything
+		}
+		// A password-required grant adds nothing to the admin's own ALL grant. When
+		// only drop-ins were readable (Partial) that grant cannot be seen, so it is
+		// assumed, as sudo/wheel/admin membership normally carries it.
+		return !noPasswd && (policy.Partial || hasAllAsRoot(t, policy, u, false))
+	}
 	seen := map[string]bool{}
 	var out []string
 	add := func(s string) {
@@ -291,37 +350,45 @@ func actors(t probe.Target, users []string, victim string) []string {
 	}
 
 	for _, u := range users {
-		u = strings.TrimSpace(u)
+		u = resolveUIDToken(t, strings.TrimSpace(u))
 		switch {
 		case u == "ALL":
 			add("any user with sudo access")
 		case strings.HasPrefix(u, "%"):
-			group := strings.TrimPrefix(strings.TrimPrefix(u, "%"), "#")
-			if probe.AdminGroups[group] {
-				continue // already root-equivalent
+			group := strings.TrimPrefix(u, "%")
+			if strings.HasPrefix(group, "#") {
+				if gid, err := strconv.Atoi(group[1:]); err == nil {
+					if name := t.GroupName(gid); name != "" {
+						group = name
+					}
+				}
 			}
 			all := t.UnprivilegedMembers(group)
 			var members []string
 			for _, m := range all {
-				if !admins[m] {
-					members = append(members, m) // a member who is NOT already root
+				if m == victim || nothingNew(m) {
+					continue
 				}
+				if acc, ok := t.AccountByName(m); ok && acc.UID == 0 {
+					continue
+				}
+				members = append(members, m)
 			}
 			switch {
 			case len(members) > 0:
 				add("group " + group + " (" + strings.Join(members, ", ") + ")")
-			case len(all) == 0:
+			case len(all) == 0 && !probe.AdminGroups[group]:
 				// A latent misconfiguration: nobody is in the group yet, but
 				// anyone added to it gets the grant. Worth reporting, honestly labelled.
 				add("members of group " + group + " (no members currently)")
 			default:
-				// every current member already holds root via an admin group: no new escalation
+				// every current member already holds what this grant gives
 			}
 		case u == "root":
 			continue
 		default:
-			if admins[u] {
-				continue // already root-equivalent through an admin group
+			if nothingNew(u) {
+				continue // already holds this through an admin group's own grant
 			}
 			if acc, ok := t.AccountByName(u); ok && acc.UID == 0 {
 				continue // another root-equivalent account
@@ -335,20 +402,91 @@ func actors(t probe.Target, users []string, victim string) []string {
 	return out
 }
 
+// resolveUIDToken turns a sudoers "#uid" user token into the account name, when
+// the uid is in the target's passwd file; anything else is returned unchanged.
+func resolveUIDToken(t probe.Target, u string) string {
+	if !strings.HasPrefix(u, "#") {
+		return u
+	}
+	uid, err := strconv.Atoi(u[1:])
+	if err != nil {
+		return u
+	}
+	if name := t.UserName(uid); name != "" {
+		return name
+	}
+	return u
+}
+
+// hasAllAsRoot reports whether user already holds a grant of ALL commands as root
+// (directly, through a %group they belong to, or through ALL), not cancelled by a
+// later "!ALL". With noPasswdOnly, only a NOPASSWD grant counts: such a user gains
+// nothing new from any further grant.
+func hasAllAsRoot(t probe.Target, policy Policy, user string, noPasswdOnly bool) bool {
+	for i, r := range policy.Rules {
+		if !ruleNamesUser(t, r, user) || !runsAsRoot(r) {
+			continue
+		}
+		for _, c := range r.Cmnds {
+			if strings.TrimSpace(c.Spec) == "ALL" && (c.NoPasswd || !noPasswdOnly) && !deniedLater(policy, i, r, "ALL") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// ruleNamesUser reports whether a rule's user list covers user: by name, #uid,
+// ALL, "the current user" (sudo -l, which only lists the caller's own rules), or
+// a %group / %#gid they belong to.
+func ruleNamesUser(t probe.Target, r Rule, user string) bool {
+	for _, tok := range r.Users {
+		tok = resolveUIDToken(t, strings.TrimSpace(tok))
+		switch {
+		case tok == user || tok == "ALL" || tok == "the current user":
+			return true
+		case strings.HasPrefix(tok, "%"):
+			group := strings.TrimPrefix(tok, "%")
+			if strings.HasPrefix(group, "#") {
+				if gid, err := strconv.Atoi(group[1:]); err == nil {
+					group = t.GroupName(gid)
+				}
+			}
+			for _, m := range t.GroupMembers(group) {
+				if m == user {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// runsAsRoot reports whether a rule lets its users run commands as root.
+func runsAsRoot(r Rule) bool {
+	for _, v := range victims(r) {
+		if v == "root" || v == "#0" {
+			return true
+		}
+	}
+	return false
+}
+
 // CommandCaps reports the capabilities a command spec ("prog [args]") grants when
 // run as victim through a sudo-like tool, reusing T-01's full analysis: GTFOBins
 // break-outs gated by the pinned-argument logic (argsControllable / arg-agnostic
 // pagers and editors), systemctl/journalctl pager escapes, and a writable target
-// binary. It is exported for the doas check (T-17); noExec mirrors a NOEXEC setting.
+// binary. It is exported for the doas check (T-16); noExec mirrors a NOEXEC setting.
 func CommandCaps(t probe.Target, spec, victim string, noExec bool) []probe.Capability {
-	return commandCaps(t, spec, victim, noExec)
+	return commandCapsFor(t, "", spec, victim, noExec)
 }
 
-// commandCaps returns the capabilities a sudo command spec grants the actor as
+// commandCapsFor returns the capabilities a sudo command spec grants invoker as
 // victim, or nil if it is not exploitable. Three ways it can be exploitable:
-// "ALL" (any command), a known GTFOBins program, or a binary the caller can
-// overwrite (they then control what sudo runs as the victim).
-func commandCaps(t probe.Target, cmnd, victim string, noExec bool) []probe.Capability {
+// "ALL" (any command), a known GTFOBins program, or a binary the invoker can
+// overwrite (they then control what sudo runs as the victim). When invoker is
+// empty or "ALL", any non-victim writer matches.
+func commandCapsFor(t probe.Target, invoker, cmnd, victim string, noExec bool) []probe.Capability {
 	cmnd = strings.TrimSpace(cmnd)
 	if cmnd == "ALL" {
 		// ALL lets the attacker choose which program sudo runs, so NOEXEC/INTERCEPT
@@ -391,11 +529,11 @@ func commandCaps(t probe.Target, cmnd, victim string, noExec bool) []probe.Capab
 	bin := firstWord(cmnd)
 	if strings.HasPrefix(bin, "/") {
 		if perm, ok, _ := t.StatFile(bin); ok {
-			// Writable BY SOMEONE OTHER THAN THE VICTIM: only then does overwriting
-			// the binary escalate. A binary writable only by the victim itself (e.g.
-			// owned by victim, mode 0755) is no escalation - the victim overwriting
-			// its own file gains nothing - so check against the victim, not root.
-			if _, writable := t.WritableFor(perm, victim, ""); writable {
+			// Writable BY SOMEONE OTHER THAN THE VICTIM (and overlapping the
+			// rule's invoker when known): only then does overwriting the binary
+			// escalate. A binary writable only by the victim itself (or only by
+			// an unrelated user whose home dir blocks traversal) is no escalation.
+			if f, writable := t.WritableFor(perm, victim, ""); writable && invokerCanAccess(t, invoker, perm, f.Actor, victim) {
 				runas := ""
 				if victim != "" && victim != "root" && victim != "ALL" {
 					runas = "-u " + victim + " "
@@ -403,9 +541,248 @@ func commandCaps(t probe.Target, cmnd, victim string, noExec bool) []probe.Capab
 				cmd := "printf '#!/bin/sh\\n/bin/sh' > " + bin + "; chmod +x " + bin + "; sudo " + runas + bin
 				return []probe.Capability{{Kind: "shell", Command: cmd}}
 			}
+		} else if cap, ok := missingTargetCap(t, invoker, bin, victim); ok {
+			// The sudo-permitted path does not exist yet, but its nearest existing
+			// ancestor directory lets the actor create it (Nibbles): they plant the
+			// script, then sudo runs it as the victim.
+			return []probe.Capability{cap}
 		}
 	}
 	return nil
+}
+
+// missingTargetCap handles a sudo-permitted absolute program path that does not
+// yet exist. If the nearest existing ancestor directory lets the invoker (or any
+// non-victim when invoker is unset/ALL) create entries, the actor can create the
+// missing file (making any intervening directories), so sudo will run
+// attacker-controlled code as the victim. Returns a shell capability, or ok=false
+// when no ancestor is creatable.
+func missingTargetCap(t probe.Target, invoker, bin, victim string) (probe.Capability, bool) {
+	dir := path.Dir(bin)
+	for dir != "/" && dir != "." && dir != "" {
+		if perm, err := t.Stat(dir); err == nil {
+			if !perm.IsDir {
+				return probe.Capability{}, false // an existing non-directory in the path: cannot create under it
+			}
+			f, creatable := t.CanCreateIn(dir, victim, "")
+			if !creatable || !invokerCanAccess(t, invoker, perm, f.Actor, victim) {
+				return probe.Capability{}, false
+			}
+			runas := ""
+			if victim != "" && victim != "root" && victim != "ALL" {
+				runas = "-u " + victim + " "
+			}
+			cmd := "mkdir -p " + path.Dir(bin) + "; printf '#!/bin/sh\\n/bin/sh' > " + bin +
+				"; chmod +x " + bin + "; sudo " + runas + bin + "   # sudo target does not exist; create it under writable " + dir
+			return probe.Capability{Kind: "shell", Command: cmd}, true
+		}
+		dir = path.Dir(dir)
+	}
+	return probe.Capability{}, false
+}
+
+// invokerCanAccess reports whether at least one account denoted by the sudoers
+// invoker token (user name, #uid, %group or +netgroup) can write perm.Path (or
+// create entries in it, for a directory) and can traverse to it. When invoker is
+// empty, "ALL", or "the current user" (the sudo -l fallback), any non-victim
+// writer matches.
+//
+// The decision is made from the path's own ownership and mode for each candidate
+// account, NOT from fActor alone: WritersReach names a single audience and, when
+// a group or the world can also write, it names that audience instead of the
+// owner. Trusting fActor dropped an invoker-owned 0775 sudo target (VM-confirmed
+// 2026-12-31). fActor is still consulted for the audiences the mode bits cannot
+// show (named POSIX ACL users and groups).
+func invokerCanAccess(t probe.Target, invoker string, perm probe.Permission, fActor, victim string) bool {
+	invoker = strings.TrimSpace(invoker)
+	if invoker == "" || invoker == "ALL" || invoker == "the current user" {
+		return true
+	}
+	if strings.HasPrefix(invoker, "+") {
+		return true // a netgroup cannot be resolved from local files: keep, do not hide
+	}
+
+	var candidates []string
+	var invokerGroup string
+	switch {
+	case strings.HasPrefix(invoker, "%"):
+		group := strings.TrimPrefix(invoker, "%")
+		if strings.HasPrefix(group, ":") {
+			return true // %:nonunix_group (sudo's non-Unix group plugin): not resolvable locally
+		}
+		if strings.HasPrefix(group, "#") {
+			if gid, err := strconv.Atoi(group[1:]); err == nil {
+				if name := t.GroupName(gid); name != "" {
+					group = name
+				} else {
+					return true // a gid absent from /etc/group (LDAP/SSSD): keep
+				}
+			}
+		}
+		invokerGroup = group
+		if _, ok := t.GroupByName(group); !ok {
+			return true // unknown group (e.g. LDAP/SSSD): do not hide a possible escalation
+		}
+		candidates = t.GroupMembers(group)
+		if len(candidates) == 0 {
+			// Empty group (latent grant): keep if world-writable or writable by
+			// this same group; reject if only an unrelated owner/user can write.
+			return worldModeWrite(perm) ||
+				(perm.Group == invokerGroup && groupModeWrite(perm)) ||
+				fActor == "any user on the system" ||
+				strings.HasSuffix(fActor, "and any other user") ||
+				fActor == "members of group "+invokerGroup
+		}
+	case strings.HasPrefix(invoker, "#"):
+		uid, err := strconv.Atoi(invoker[1:])
+		if err != nil {
+			return true
+		}
+		name := t.UserName(uid)
+		if name == "" {
+			return true // a uid absent from /etc/passwd (LDAP/SSSD): keep, do not hide
+		}
+		candidates = []string{name}
+	default:
+		candidates = []string{invoker}
+	}
+
+	hasACL := pathHasACL(t, perm.Path)
+	// A named ACL group the local files cannot resolve (an LDAP/SSSD gid) may
+	// include any candidate: its membership is invisible here, so it is kept
+	// rather than hidden (VM-verified 2026-12-31: g:25002:rwx on a NOPASSWD
+	// target, a local invoker with that LDAP group as a supplementary group).
+	unresolvedACLGroup := false
+	if hasACL {
+		if g, ok := t.ACLWriteGrants(perm); ok {
+			for _, name := range g.Groups {
+				if probe.IsUnresolvedID(name) {
+					unresolvedACLGroup = true
+				}
+			}
+		}
+	}
+	for _, u := range candidates {
+		if u == victim || u == "root" {
+			continue
+		}
+		if _, reachable := t.Reach(perm.Path, probe.Audience{Users: []string{u}}, victim); !reachable {
+			continue
+		}
+		if unresolvedACLGroup || invokerWritesByMode(t, u, perm, hasACL) || actorCovers(t, u, perm, fActor) {
+			return true
+		}
+	}
+	return false
+}
+
+// worldModeWrite reports whether the "other" bits let any user write perm (for a
+// directory, write AND search, which creating an entry needs).
+func worldModeWrite(perm probe.Permission) bool {
+	return perm.WorldWritable() && (!perm.IsDir || perm.Mode&0o001 != 0)
+}
+
+// groupModeWrite is worldModeWrite for the owning group's bits.
+func groupModeWrite(perm probe.Permission) bool {
+	return perm.GroupWritable() && (!perm.IsDir || perm.Mode&0o010 != 0)
+}
+
+// invokerWritesByMode reports whether user can write perm from its ownership and
+// mode bits: as its owner (who can always chmod and rewrite it), through the
+// world bits, or as a member of its owning group. A group-writable path whose
+// group is not in the local files (a directory-service group) is kept, since the
+// user may belong to it. Under a POSIX ACL the group bits are the mask, not the
+// owning group's permission, so the owning-group test is left to actorCovers
+// (which WritersReach resolved from the ACL itself).
+func invokerWritesByMode(t probe.Target, user string, perm probe.Permission, hasACL bool) bool {
+	if perm.Owner != "" && perm.Owner == user {
+		return true
+	}
+	if worldModeWrite(perm) {
+		return true
+	}
+	if hasACL || !groupModeWrite(perm) {
+		return false
+	}
+	if perm.Group == "" {
+		return true // gid with no local name: possibly a directory-service group the user is in
+	}
+	if _, ok := t.GroupByName(perm.Group); !ok {
+		return true
+	}
+	for _, m := range t.GroupMembers(perm.Group) {
+		if m == user {
+			return true
+		}
+	}
+	return false
+}
+
+// actorCovers reports whether user falls inside the single writer audience
+// WritersReach rendered as fActor. It is how ACL-only grants (named users, or
+// named groups merged into the audience) are matched.
+func actorCovers(t probe.Target, user string, perm probe.Permission, fActor string) bool {
+	inList := func(name string, list []string) bool {
+		for _, item := range list {
+			if item == name {
+				return true
+			}
+		}
+		return false
+	}
+	switch {
+	case fActor == "any user on the system" || strings.HasSuffix(fActor, "and any other user"):
+		return true
+	case strings.HasPrefix(fActor, "its owner "):
+		return user == strings.TrimPrefix(fActor, "its owner ")
+	case strings.HasPrefix(fActor, "members of group "):
+		group := strings.TrimPrefix(fActor, "members of group ")
+		if _, ok := t.GroupByName(group); !ok {
+			return true // a directory-service group (or "gid N"): membership not provable locally
+		}
+		return inList(user, t.GroupMembers(group))
+	case strings.HasPrefix(fActor, "user "):
+		return user == strings.TrimPrefix(fActor, "user ")
+	case strings.HasPrefix(fActor, "users "):
+		body := strings.TrimPrefix(fActor, "users ")
+		truncated := false
+		if idx := strings.Index(body, " and "); idx >= 0 && strings.HasSuffix(body, " more") {
+			truncated = true
+			body = body[:idx]
+		}
+		for _, part := range strings.Split(body, ",") {
+			if strings.TrimSpace(part) == user {
+				return true
+			}
+		}
+		return truncated && (userHasModeWrite(t, user, perm) || pathHasACL(t, perm.Path))
+	}
+	return false
+}
+
+// userHasModeWrite reports whether user holds write permission on perm from its
+// POSIX mode bits and ownership alone (requiring execute/search for directories).
+func userHasModeWrite(t probe.Target, user string, perm probe.Permission) bool {
+	if perm.Owner == user {
+		return true
+	}
+	if perm.WorldWritable() && (!perm.IsDir || perm.Mode&0o001 != 0) {
+		return true
+	}
+	if perm.GroupWritable() && (!perm.IsDir || perm.Mode&0o010 != 0) && perm.Group != "" {
+		for _, m := range t.GroupMembers(perm.Group) {
+			if m == user {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// pathHasACL reports whether a path carries a POSIX access ACL.
+func pathHasACL(t probe.Target, absolute string) bool {
+	sz, err := syscall.Getxattr(t.Path(absolute), "system.posix_acl_access", nil)
+	return err == nil && sz > 0
 }
 
 // argAgnosticBreakout lists programs whose interactive shell escape works no
@@ -631,7 +1008,8 @@ func sudoersExposureFindings(t probe.Target) []probe.Finding {
 			Actor:    actor,
 			Gains:    "sudoers policy contents (allowed commands, run-as accounts and NOPASSWD rules)",
 			Effect:   "read sudoers policy rules directly without authenticating to sudo",
-			Command:  "cat " + filePath + "   # confirm exposure (fix: chmod 0440 " + filePath + " && chown root:root " + filePath + ")",
+			Command:  "chmod 0440 " + filePath + " && chown root:root " + filePath,
+			Exploit:  "cat " + filePath + "   # read the sudoers policy directly without authenticating to sudo",
 			Sev:      probe.SevLow,
 		})
 	}

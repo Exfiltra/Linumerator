@@ -426,9 +426,9 @@ func TestPathHijackViaWritableCustomPathDir(t *testing.T) {
 	if !strings.Contains(reason, "-> alice") {
 		t.Errorf("the relative command runs as alice: %s", reason)
 	}
-	// /usr/bin is a default search dir owned by T-16: it must not be reported here.
+	// /usr/bin is a default search dir owned by T-15: it must not be reported here.
 	if strings.Contains(reason, "PATH entry /usr/bin") {
-		t.Errorf("system PATH dirs are T-16's job, not T-07's: %s", reason)
+		t.Errorf("system PATH dirs are T-15's job, not T-07's: %s", reason)
 	}
 }
 
@@ -453,7 +453,7 @@ func TestNestedPathHijackInRootRunScript(t *testing.T) {
 		t.Errorf("finding should name the followed script and run as root: %s", reason)
 	}
 	if strings.Contains(reason, "PATH entry /usr/bin") {
-		t.Errorf("system PATH dirs are T-16's job, not T-07's: %s", reason)
+		t.Errorf("system PATH dirs are T-15's job, not T-07's: %s", reason)
 	}
 }
 
@@ -509,7 +509,7 @@ func TestWritableScriptNotAlsoFollowed(t *testing.T) {
 
 func TestRelativeCommandWithDefaultPathNotFlagged(t *testing.T) {
 	// A relative command and NO PATH= in the crontab resolves on the default search
-	// path, which is T-16's responsibility; T-07 must not flag it (no duplication).
+	// path, which is T-15's responsibility; T-07 must not flag it (no duplication).
 	env := newEnv(t).
 		Write("/etc/cron.d/reljob", 0o644, "* * * * * root backup.sh\n")
 
@@ -625,5 +625,357 @@ func TestStickyDirOwnedByUserReplaceable(t *testing.T) {
 	ex, reason := scan(env.Target())
 	if !ex || !strings.Contains(reason, "its owner alice") {
 		t.Fatalf("sticky dir owned by a non-root user makes its files replaceable: %v %q", ex, reason)
+	}
+}
+
+// --- Cluster 4: Python interpreter library-path hijack (FriendZone, Symfonos 3) ---
+
+func TestCronPythonWritableStdlibModule(t *testing.T) {
+	env := newEnv(t).
+		Mkdir("/usr/lib/python2.7", 0o755).
+		Write("/usr/lib/python2.7/os.py", 0o644, "# os\n").
+		Write("/usr/lib/python2.7/ftplib.py", 0o666, "# writable stdlib module\n").
+		Write("/opt/job.py", 0o644, "import ftplib\n").
+		Write("/etc/cron.d/pyjob", 0o644, "* * * * * root /usr/bin/python2.7 /opt/job.py\n")
+	ex, reason := scan(env.Target())
+	if !ex || !strings.Contains(reason, "/usr/lib/python2.7/ftplib.py") {
+		t.Fatalf("cron python stdlib hijack missed: %v %q", ex, reason)
+	}
+}
+
+func TestCronPythonCleanStdlibQuiet(t *testing.T) {
+	env := newEnv(t).
+		Mkdir("/usr/lib/python2.7", 0o755).
+		Write("/usr/lib/python2.7/os.py", 0o644, "# os\n").
+		Write("/usr/lib/python2.7/ftplib.py", 0o644, "# read-only stdlib module\n").
+		Write("/opt/job.py", 0o644, "import ftplib\n").
+		Write("/etc/cron.d/pyjob", 0o644, "* * * * * root /usr/bin/python2.7 /opt/job.py\n")
+	if ex, reason := scan(env.Target()); ex {
+		t.Fatalf("read-only stdlib module must be clean: %q", reason)
+	}
+}
+
+// --- Cluster 5: git supply chain (Hunit) ---
+
+func TestCronGitPullWritableHook(t *testing.T) {
+	env := newEnv(t).
+		Mkdir("/opt/repo/.git/hooks", 0o755).
+		Write("/opt/repo/.git/HEAD", 0o644, "ref: refs/heads/master\n").
+		Write("/opt/repo/.git/config", 0o644, "[core]\n").
+		Write("/opt/repo/.git/hooks/post-merge", 0o777, "#!/bin/sh\n").
+		Write("/etc/cron.d/pull", 0o644, "* * * * * root git -C /opt/repo pull\n").
+		WithCommands(map[string]string{"git": "git version 2.7.4\n"})
+	ex, reason := scan(env.Target())
+	if !ex || !strings.Contains(reason, "/opt/repo/.git/hooks/post-merge") {
+		t.Fatalf("git pull writable hook missed: %v %q", ex, reason)
+	}
+}
+
+func TestCronGitFetchDoesNotReportHook(t *testing.T) {
+	// fetch runs no merge hook, so a writable (executable) post-merge is not a path
+	// via fetch, even on a git that runs reference-transaction.
+	env := newEnv(t).
+		Mkdir("/opt/repo/.git/hooks", 0o755).
+		Write("/opt/repo/.git/HEAD", 0o644, "ref: refs/heads/master\n").
+		Write("/opt/repo/.git/config", 0o644, "[core]\n").
+		Write("/opt/repo/.git/hooks/post-merge", 0o777, "#!/bin/sh\n").
+		Write("/etc/cron.d/fetch", 0o644, "* * * * * root git -C /opt/repo fetch\n").
+		WithCommands(map[string]string{"git": "git version 2.52.0\n"})
+	if ex, reason := scan(env.Target()); ex {
+		t.Fatalf("git fetch must not report a merge hook: %q", reason)
+	}
+}
+
+func gitFetchEnv(t *testing.T, hooksMode os.FileMode, gitVer string) *probetest.Env {
+	e := newEnv(t).
+		Mkdir("/opt/repo/.git/hooks", hooksMode).
+		Write("/opt/repo/.git/HEAD", 0o644, "ref: refs/heads/master\n").
+		Write("/opt/repo/.git/config", 0o644, "[core]\n").
+		Write("/etc/cron.d/fetch", 0o644, "* * * * * root git -C /opt/repo fetch\n")
+	if gitVer != "" {
+		e = e.WithCommands(map[string]string{"git": gitVer})
+	}
+	return e
+}
+
+func TestCronGitFetchWritableHooksDirModernGit(t *testing.T) {
+	// git >= 2.28: fetch runs reference-transaction on ref updates (VM: git 2.52 ran
+	// a planted hook as uid 0 under a root fetch).
+	ex, reason := scan(gitFetchEnv(t, 0o777, "git version 2.52.0\n").Target())
+	if !ex || !strings.Contains(reason, "reference-transaction") || strings.Contains(reason, "unconfirmed") {
+		t.Fatalf("fetch + writable hooks dir on git 2.52 missed or downgraded: %v %q", ex, reason)
+	}
+}
+
+func TestCronGitFetchWritableRefTxHook(t *testing.T) {
+	env := gitFetchEnv(t, 0o755, "git version 2.30.1\n").
+		Write("/opt/repo/.git/hooks/reference-transaction", 0o777, "#!/bin/sh\n")
+	ex, reason := scan(env.Target())
+	if !ex || !strings.Contains(reason, "/opt/repo/.git/hooks/reference-transaction") {
+		t.Fatalf("writable reference-transaction hook via fetch missed: %v %q", ex, reason)
+	}
+}
+
+func TestCronGitFetchOldGitClean(t *testing.T) {
+	// git < 2.28 has no reference-transaction hook: fetch runs nothing plantable.
+	if ex, reason := scan(gitFetchEnv(t, 0o777, "git version 2.7.4\n").Target()); ex {
+		t.Fatalf("fetch on git 2.7.4 must be clean: %q", reason)
+	}
+}
+
+func TestCronGitFetchUnknownGitUnconfirmed(t *testing.T) {
+	ex, reason := scan(gitFetchEnv(t, 0o777, "").Target())
+	if !ex || !strings.Contains(reason, "unconfirmed") || !strings.Contains(reason, "2.28") {
+		t.Fatalf("fetch with unreadable git version must be kept as unconfirmed: %v %q", ex, reason)
+	}
+}
+
+func TestCronGitPullWritableConfig(t *testing.T) {
+	env := newEnv(t).
+		Mkdir("/opt/repo/.git/hooks", 0o755).
+		Write("/opt/repo/.git/HEAD", 0o644, "ref: refs/heads/master\n").
+		Write("/opt/repo/.git/config", 0o666, "[core]\n").
+		Write("/etc/cron.d/pull", 0o644, "* * * * * root git -C /opt/repo pull\n").
+		WithCommands(map[string]string{"git": "git version 2.7.4\n"})
+	ex, reason := scan(env.Target())
+	if !ex || !strings.Contains(reason, "/opt/repo/.git/config") {
+		t.Fatalf("writable git config missed: %v %q", ex, reason)
+	}
+}
+
+// --- Cluster 5: glob / directory execute-consumers (Topology, Inject) ---
+
+func TestCronGnuplotGlobWritableDir(t *testing.T) {
+	env := newEnv(t).
+		Mkdir("/opt/gnuplot", 0o777).
+		Write("/etc/cron.d/plot", 0o644, "* * * * * root gnuplot /opt/gnuplot/*.plt\n")
+	ex, reason := scan(env.Target())
+	if !ex || !strings.Contains(reason, "gnuplot") || !strings.Contains(reason, "/opt/gnuplot") {
+		t.Fatalf("gnuplot glob consumer missed: %v %q", ex, reason)
+	}
+}
+
+func TestCronRunPartsWritableDir(t *testing.T) {
+	env := newEnv(t).
+		Mkdir("/opt/rp", 0o777).
+		Write("/etc/cron.d/rp", 0o644, "* * * * * root run-parts /opt/rp\n")
+	if ex, reason := scan(env.Target()); !ex || !strings.Contains(reason, "/opt/rp") {
+		t.Fatalf("run-parts dir consumer missed: %v %q", ex, reason)
+	}
+}
+
+func TestCronGlobNonWritableDirClean(t *testing.T) {
+	env := newEnv(t).
+		Mkdir("/opt/gnuplot", 0o755).
+		Write("/etc/cron.d/plot", 0o644, "* * * * * root gnuplot /opt/gnuplot/*.plt\n")
+	if ex, reason := scan(env.Target()); ex {
+		t.Fatalf("gnuplot over a 0755 dir must be clean: %q", reason)
+	}
+}
+
+func TestCronDataConsumerNotFlagged(t *testing.T) {
+	// cat is a data-only consumer: a glob over a writable dir is not code execution.
+	env := newEnv(t).
+		Mkdir("/opt/data", 0o777).
+		Write("/etc/cron.d/cat", 0o644, "* * * * * root cat /opt/data/*.log\n")
+	if ex, reason := scan(env.Target()); ex {
+		t.Fatalf("data-only consumer (cat) must not be flagged: %q", reason)
+	}
+}
+
+func TestCronGitPullNonExecHookNotReported(t *testing.T) {
+	// A writable but NON-executable existing hook is inert: git runs only executable
+	// hooks, and a non-owner cannot set the execute bit. The hooks dir here is 0755,
+	// so no new hook can be planted either. VM-verified.
+	env := newEnv(t).
+		Mkdir("/opt/repo/.git/hooks", 0o755).
+		Write("/opt/repo/.git/HEAD", 0o644, "ref: refs/heads/master\n").
+		Write("/opt/repo/.git/config", 0o644, "[core]\n").
+		Write("/opt/repo/.git/hooks/post-merge", 0o666, "#!/bin/sh\n").
+		Write("/etc/cron.d/pull", 0o644, "* * * * * root git -C /opt/repo pull\n").
+		WithCommands(map[string]string{"git": "git version 2.7.4\n"})
+	if ex, reason := scan(env.Target()); ex {
+		t.Fatalf("non-executable writable hook must not be reported: %q", reason)
+	}
+}
+
+func TestCronGitPullWritableHooksDir(t *testing.T) {
+	// A writable hooks DIRECTORY lets the actor plant a new, executable hook they own.
+	env := newEnv(t).
+		Mkdir("/opt/repo/.git/hooks", 0o777).
+		Write("/opt/repo/.git/HEAD", 0o644, "ref: refs/heads/master\n").
+		Write("/opt/repo/.git/config", 0o644, "[core]\n").
+		Write("/etc/cron.d/pull", 0o644, "* * * * * root git -C /opt/repo pull\n").
+		WithCommands(map[string]string{"git": "git version 2.7.4\n"})
+	ex, reason := scan(env.Target())
+	if !ex || !strings.Contains(reason, "/opt/repo/.git/hooks") {
+		t.Fatalf("writable hooks directory missed: %v %q", ex, reason)
+	}
+}
+
+// --- Shell globConsumerFindings regression tests (live Ubuntu 16.04 / CentOS 10 FPs) ---
+
+func TestCronShellInlineAndDataArgGlobsQuiet(t *testing.T) {
+	cases := []struct {
+		name string
+		cmd  string
+	}{
+		{"sh -c glob", `/bin/sh -c 'rm -f /tmp/val_*.tmp'`},
+		{"bash -ec glob", `/bin/bash -ec 'rm -f /tmp/val_*.tmp'`},
+		{"bash -xc glob", `/bin/bash -xc 'rm -f /tmp/val_*.tmp'`},
+		{"bash attached -c glob", `/bin/bash -c'rm -f /tmp/val_*.tmp'`},
+		{"bash -s glob", `/bin/bash -s /var/tmp/val_*.log`},
+		{"bash -o option then -c", `/bin/bash -o pipefail -c 'rm -f /tmp/val_*.tmp'`},
+		{"bash +o option then -c", `/bin/bash +o pipefail -c 'rm -f /tmp/val_*.tmp'`},
+		{"bash --rcfile then -c", `/bin/bash --rcfile /tmp/rc -c 'rm -f /tmp/val_*.tmp'`},
+		{"bash data arg glob", `/bin/bash /opt/noop.sh /var/tmp/val_*.log`},
+		{"bash -euo pipefail data arg glob", `/bin/bash -euo pipefail /opt/noop.sh /var/tmp/val_*.log`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newEnv(t).
+				Mkdir("/tmp", 0o777).
+				Mkdir("/var/tmp", 0o777).
+				Write("/opt/noop.sh", 0o755, "#!/bin/sh\n").
+				Write("/etc/cron.d/j", 0o644, "* * * * * root "+tc.cmd+"\n")
+			if ex, reason := scan(env.Target()); ex {
+				t.Fatalf("%s (%q) must not fire: %s", tc.name, tc.cmd, reason)
+			}
+		})
+	}
+}
+
+func TestCronShellFirstPositionalGlobReported(t *testing.T) {
+	cases := []struct {
+		name string
+		cmd  string
+	}{
+		{"plain", `/bin/bash /opt/scripts/*.sh`},
+		{"with data arg", `/bin/bash /opt/scripts/*.sh /var/tmp/ignored.log`},
+		{"after --", `/bin/bash -- /opt/scripts/*.sh`},
+		{"after -euo pipefail", `/bin/bash -euo pipefail /opt/scripts/*.sh /var/tmp/ignored.log`},
+		{"after -onoclobber", `/bin/bash -onoclobber /opt/scripts/*.sh`},
+		{"after --init-file", `/bin/bash --init-file /etc/profile /opt/scripts/*.sh`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newEnv(t).
+				Mkdir("/opt/scripts", 0o777).
+				Write("/etc/cron.d/j", 0o644, "* * * * * root "+tc.cmd+"\n")
+			ex, reason := scan(env.Target())
+			if !ex || !strings.Contains(reason, "/opt/scripts") {
+				t.Fatalf("%s (%q) missed writable shell script glob: %v %q", tc.name, tc.cmd, ex, reason)
+			}
+		})
+	}
+}
+
+func TestCronGnuplotGlobAfterOtherArgStillReported(t *testing.T) {
+	// Non-shell consumers keep scanning all non-option operands.
+	env := newEnv(t).
+		Mkdir("/opt/plt", 0o777).
+		Write("/opt/header.plt", 0o644, "# safe\n").
+		Write("/etc/cron.d/plot", 0o644, "* * * * * root gnuplot /opt/header.plt /opt/plt/*.plt\n")
+	ex, reason := scan(env.Target())
+	if !ex || !strings.Contains(reason, "gnuplot") || !strings.Contains(reason, "/opt/plt") {
+		t.Fatalf("gnuplot second-operand glob missed: %v %q", ex, reason)
+	}
+}
+
+// --- Python relative script and shebang regression tests (live Ubuntu 16.04 / CentOS 10 FNs) ---
+
+func TestCronPythonRelativeScriptAfterCd(t *testing.T) {
+	env := newEnv(t).
+		Mkdir("/usr/bin", 0o755).
+		Mkdir("/usr/lib/python3.12", 0o755).
+		Write("/usr/lib/python3.12/os.py", 0o644, "# frozen on 3.12\n").
+		Write("/usr/lib/python3.12/ftplib.py", 0o666, "# writable stdlib module\n").
+		Write("/opt/app/job.py", 0o644, "import ftplib\n").
+		Write("/etc/cron.d/pyjob", 0o644, "* * * * * root cd /opt/app && python3 job.py\n")
+	env.Symlink(env.Path("/usr/bin/python3.12"), "/usr/bin/python3")
+	ex, reason := scan(env.Target())
+	if !ex || !strings.Contains(reason, "/usr/lib/python3.12/ftplib.py") {
+		t.Fatalf("cron cd + relative python3 script missed writable ftplib.py: %v %q", ex, reason)
+	}
+}
+
+func TestCronPythonRelativeScriptWithOptionsAndInlineQuiet(t *testing.T) {
+	env := newEnv(t).
+		Mkdir("/usr/lib/python2.7", 0o755).
+		Write("/usr/lib/python2.7/os.py", 0o644, "# os\n").
+		Write("/usr/lib/python2.7/ftplib.py", 0o666, "# writable stdlib module\n").
+		Write("/opt/app/job.py", 0o644, "import ftplib\n").
+		Write("/etc/cron.d/pyjob", 0o644, "* * * * * root cd /opt/app && python2.7 -W once job.py\n")
+	ex, reason := scan(env.Target())
+	if !ex || !strings.Contains(reason, "/usr/lib/python2.7/ftplib.py") {
+		t.Fatalf("cron python2.7 -W once relative script missed ftplib.py: %v %q", ex, reason)
+	}
+
+	// Inline -c must not read the code string as a script file (only startup os.py stays read-only).
+	inlineEnv := newEnv(t).
+		Mkdir("/usr/lib/python3.12", 0o755).
+		Write("/usr/lib/python3.12/os.py", 0o644, "# os\n").
+		Write("/usr/lib/python3.12/ftplib.py", 0o666, "# writable\n").
+		Write("/opt/app/job.py", 0o644, "import ftplib\n").
+		Write("/etc/cron.d/pyjob", 0o644, "* * * * * root cd /opt/app && python3.12 -c 'print(1)' job.py\n")
+	if ex, reason := scan(inlineEnv.Target()); ex {
+		t.Fatalf("python -c must not inspect trailing args as a script file: %s", reason)
+	}
+}
+
+func TestCronPythonDirectShebangPy27(t *testing.T) {
+	env := newEnv(t).
+		Mkdir("/usr/lib/python2.7", 0o755).
+		Write("/usr/lib/python2.7/os.py", 0o644, "# os\n").
+		Write("/usr/lib/python2.7/ftplib.py", 0o666, "# writable stdlib module\n").
+		Write("/opt/app/job.py", 0o755, "#!/usr/bin/python2.7\nimport ftplib\n").
+		Write("/etc/cron.d/pyjob", 0o644, "* * * * * root /opt/app/job.py\n")
+	ex, reason := scan(env.Target())
+	if !ex || !strings.Contains(reason, "/usr/lib/python2.7/ftplib.py") {
+		t.Fatalf("cron direct python2.7 shebang missed writable ftplib.py: %v %q", ex, reason)
+	}
+}
+
+func TestCronPythonEnvShebangPy3(t *testing.T) {
+	env := newEnv(t).
+		Mkdir("/usr/bin", 0o755).
+		Mkdir("/usr/lib/python3.12", 0o755).
+		Write("/usr/lib/python3.12/os.py", 0o644, "# frozen on 3.12\n").
+		Write("/usr/lib/python3.12/ftplib.py", 0o666, "# writable stdlib module\n").
+		Write("/opt/app/job.py", 0o755, "#!/usr/bin/env python3\nimport ftplib\n").
+		Write("/etc/cron.d/pyjob", 0o644, "* * * * * root /opt/app/job.py\n")
+	env.Symlink(env.Path("/usr/bin/python3.12"), "/usr/bin/python3")
+	ex, reason := scan(env.Target())
+	if !ex || !strings.Contains(reason, "/usr/lib/python3.12/ftplib.py") {
+		t.Fatalf("cron env python3 shebang missed writable ftplib.py: %v %q", ex, reason)
+	}
+}
+
+func TestCronPythonRelativeShebangAfterCd(t *testing.T) {
+	env := newEnv(t).
+		Mkdir("/usr/lib/python2.7", 0o755).
+		Write("/usr/lib/python2.7/os.py", 0o644, "# os\n").
+		Write("/usr/lib/python2.7/ftplib.py", 0o666, "# writable stdlib module\n").
+		Write("/opt/app/job.py", 0o755, "#!/usr/bin/python2.7\nimport ftplib\n").
+		Write("/etc/cron.d/pyjob", 0o644, "* * * * * root cd /opt/app && ./job.py\n")
+	ex, reason := scan(env.Target())
+	if !ex || !strings.Contains(reason, "/usr/lib/python2.7/ftplib.py") {
+		t.Fatalf("cron cd + relative python shebang missed writable ftplib.py: %v %q", ex, reason)
+	}
+}
+
+func TestCronNonTarWildcardOmitsProseExploitAndChecksDir(t *testing.T) {
+	env := newEnv(t).
+		Mkdir("/var/www", 0o777).
+		Write("/etc/cron.d/sync", 0o644, "0 2 * * * root cd /var/www && rsync -a * /srv/bak/\n")
+	ex, reason := scan(env.Target())
+	if !ex {
+		t.Fatalf("expected rsync wildcard finding")
+	}
+	if strings.Contains(reason, "exploit:") {
+		t.Errorf("non-tar wildcard must not emit prose in exploit::\n%s", reason)
+	}
+	if !strings.Contains(reason, "confirm:  namei -l '/var/www'") {
+		t.Errorf("wildcard confirm must inspect writable cwd, not crontab:\n%s", reason)
 	}
 }

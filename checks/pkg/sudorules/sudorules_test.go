@@ -713,17 +713,50 @@ func TestExecTagReenablesUnderGlobalNoexec(t *testing.T) {
 // --- Issue 3 (2026-12-20 second pass): admin users already hold root ---
 
 func TestDirectRuleForAdminUserNotReported(t *testing.T) {
-	// alice is in sudo, so a direct NOPASSWD rule for her is not a NEW escalation.
-	e := env(t, "alice ALL=(ALL) NOPASSWD: /usr/bin/find\n").
+	// alice is in sudo and already holds NOPASSWD ALL, so a direct NOPASSWD rule
+	// for her is not a NEW escalation.
+	e := env(t, "%sudo ALL=(ALL:ALL) NOPASSWD: ALL\nalice ALL=(ALL) NOPASSWD: /usr/bin/find\n").
 		Write("/etc/group", 0o644, "root:x:0:\nsudo:x:27:alice\n")
 	if ex, reason := scanSudo(e.Target()); ex {
-		t.Fatalf("admin-group user with a direct rule must not be reported: %s", reason)
+		t.Fatalf("admin-group user with NOPASSWD ALL must not be reported: %s", reason)
+	}
+}
+
+func TestNoPasswdRuleForPasswordAdminReported(t *testing.T) {
+	// f1 #8 (VM-confirmed): alice is in sudo, whose ALL grant needs her password,
+	// so a NOPASSWD find grant is a passwordless root path she did not have.
+	e := env(t, "%sudo ALL=(ALL:ALL) ALL\nalice ALL=(root) NOPASSWD: /usr/bin/find\n").
+		Write("/etc/group", 0o644, "root:x:0:\nsudo:x:27:alice\n")
+	ex, reason := scanSudo(e.Target())
+	if !ex || !strings.Contains(reason, "user alice may run '/usr/bin/find' as root with no password") {
+		t.Fatalf("NOPASSWD break-out for a password-gated admin must be reported: %v %q", ex, reason)
+	}
+}
+
+func TestPasswordRuleForPasswordAdminNotReported(t *testing.T) {
+	// Negative control: a password-required find adds nothing to alice's own
+	// password-required ALL grant.
+	e := env(t, "%sudo ALL=(ALL:ALL) ALL\nalice ALL=(root) /usr/bin/find\n").
+		Write("/etc/group", 0o644, "root:x:0:\nsudo:x:27:alice\n")
+	if ex, reason := scanSudo(e.Target()); ex {
+		t.Fatalf("password-required grant for an admin must not be reported: %s", reason)
+	}
+}
+
+func TestPasswdTagResetsNoPasswdForAdmin(t *testing.T) {
+	// "NOPASSWD: /usr/bin/id, PASSWD: /usr/bin/find": find needs a password, so for
+	// a password-gated admin it is nothing new.
+	e := env(t, "%sudo ALL=(ALL:ALL) ALL\nalice ALL=(root) NOPASSWD: /usr/bin/id, PASSWD: /usr/bin/find\n").
+		Write("/etc/group", 0o644, "root:x:0:\nsudo:x:27:alice\n")
+	if ex, reason := scanSudo(e.Target()); ex {
+		t.Fatalf("PASSWD: find for an admin must not be reported: %s", reason)
 	}
 }
 
 func TestGroupRuleListsOnlyNonAdminMembers(t *testing.T) {
-	// %ops grants a break-out; alice is also in sudo (already root), bob is not.
-	e := env(t, "%ops ALL=(ALL) NOPASSWD: /usr/bin/find\n").
+	// %ops grants a break-out; alice is also in sudo with NOPASSWD ALL (nothing
+	// new), bob is not.
+	e := env(t, "%sudo ALL=(ALL) NOPASSWD: ALL\n%ops ALL=(ALL) NOPASSWD: /usr/bin/find\n").
 		Write("/etc/group", 0o644, "root:x:0:\nsudo:x:27:alice\nops:x:1600:alice,bob\n")
 	ex, reason := scanSudo(e.Target())
 	if !ex || !strings.Contains(reason, "bob") {
@@ -734,12 +767,23 @@ func TestGroupRuleListsOnlyNonAdminMembers(t *testing.T) {
 	}
 }
 
+func TestAdminGroupNoPasswdBreakoutReported(t *testing.T) {
+	// "%sudo ... NOPASSWD: find" next to the stock password-required "%sudo ALL":
+	// every sudo member gains passwordless root.
+	e := env(t, "%sudo ALL=(ALL:ALL) ALL\n%sudo ALL=(root) NOPASSWD: /usr/bin/find\n").
+		Write("/etc/group", 0o644, "root:x:0:\nsudo:x:27:alice\n")
+	ex, reason := scanSudo(e.Target())
+	if !ex || !strings.Contains(reason, "group sudo (alice)") {
+		t.Fatalf("NOPASSWD break-out for %%sudo must be reported: %v %q", ex, reason)
+	}
+}
+
 func TestPreloadSkipsAdminUser(t *testing.T) {
-	// T-02: LD_PRELOAD kept for an admin user grants nothing new - she is already root.
-	e := env(t, "Defaults env_keep += LD_PRELOAD\nalice ALL=(ALL) NOPASSWD: /usr/bin/id\n").
+	// T-02: LD_PRELOAD kept for an admin user who already holds NOPASSWD ALL grants nothing new.
+	e := env(t, "Defaults env_keep += LD_PRELOAD\n%sudo ALL=(ALL) NOPASSWD: ALL\nalice ALL=(ALL) NOPASSWD: /usr/bin/id\n").
 		Write("/etc/group", 0o644, "root:x:0:\nsudo:x:27:alice\n")
 	if ex, reason := scanPreload(e.Target()); ex {
-		t.Fatalf("admin user is already root; LD_PRELOAD is not a new escalation: %s", reason)
+		t.Fatalf("admin user is already passwordless root; LD_PRELOAD is not a new escalation: %s", reason)
 	}
 }
 
@@ -776,7 +820,7 @@ func TestSudoeditUnderNoexecStillReported(t *testing.T) {
 }
 
 func TestSudoeditAdminUserNotReported(t *testing.T) {
-	e := env(t, "alice ALL=(root) sudoedit /etc/sudoers.d/app\n").
+	e := env(t, "%sudo ALL=(ALL:ALL) ALL\nalice ALL=(root) sudoedit /etc/sudoers.d/app\n").
 		Write("/etc/group", 0o644, "root:x:0:\nsudo:x:27:alice\n")
 	if ex, reason := scanSudo(e.Target()); ex {
 		t.Fatalf("admin user already holds root; sudoedit grant is not a new escalation: %s", reason)
@@ -980,5 +1024,36 @@ func TestWorldWritableMainSudoersNotParsedAsLive(t *testing.T) {
 	ex, reason := scanSudo(e.Target())
 	if ex || strings.Contains(reason, "/usr/bin/find") {
 		t.Fatalf("rules in a world-writable /etc/sudoers must not be reported as live: %v %q", ex, reason)
+	}
+}
+
+func TestACLWriteByLDAPOnlyGroupReported(t *testing.T) {
+	// VM-verified 2026-12-31 (AlmaLinux 9.6 + SSSD/LDAP): a NOPASSWD target
+	// 0750 root:root with an ACL g:25002:rwx, where gid 25002 is defined only in
+	// LDAP and the local invoker holds it as a supplementary group. The invoker
+	// overwrote the target and ran it as root. The gid is not in /etc/group, so
+	// its membership cannot be proven to exclude the invoker: keep it.
+	acl := []byte{2, 0, 0, 0,
+		0x01, 0, 7, 0, 0xff, 0xff, 0xff, 0xff, // USER_OBJ rwx
+		0x04, 0, 5, 0, 0xff, 0xff, 0xff, 0xff, // GROUP_OBJ r-x
+		0x08, 0, 7, 0, 0xaa, 0x61, 0, 0, // GROUP 25002 rwx
+		0x10, 0, 7, 0, 0xff, 0xff, 0xff, 0xff, // MASK rwx
+		0x20, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, // OTHER ---
+	}
+	e := env(t, "alice ALL=(root) NOPASSWD: /opt/target4\n").
+		Write("/opt/target4", 0o770, "x").
+		WithXattr("/opt/target4", "system.posix_acl_access", acl)
+	ex, reason := scanSudo(e.Target())
+	if !ex || !strings.Contains(reason, "> /opt/target4") {
+		t.Fatalf("NOPASSWD target writable via an LDAP-only ACL group missed: %v %q", ex, reason)
+	}
+
+	// Control: the same ACL with the LDAP group's write removed is not writable.
+	acl[22] = 5 // GROUP 25002 r-x
+	e2 := env(t, "alice ALL=(root) NOPASSWD: /opt/target4\n").
+		Write("/opt/target4", 0o770, "x").
+		WithXattr("/opt/target4", "system.posix_acl_access", acl)
+	if _, reason := scanSudo(e2.Target()); strings.Contains(reason, "> /opt/target4") {
+		t.Fatalf("read-only ACL group reported as a writer: %q", reason)
 	}
 }

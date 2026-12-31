@@ -250,3 +250,17 @@ func TestAllowlistedBinaryOwnedByNonRootStillReported(t *testing.T) {
 		t.Fatalf("non-root copy of an allowlisted binary should be reported: %q", reason)
 	}
 }
+
+func TestUnreachableParentDirSuppressesGtfobinsAndRenamedCopy(t *testing.T) {
+	// A 0700 root:root parent directory blocks traversal for non-root users, so
+	// neither a GTFOBins binary nor a renamed copy of bash inside it is reportable.
+	const bashBytes = "\x7fELF-fake-bash-interpreter-bytes-v1\n"
+	env := newEnv(t).
+		Write("/bin/bash", 0o755, bashBytes).
+		Mkdir("/opt/private", 0o700).
+		Write("/opt/private/find", setuid, "x").
+		Write("/opt/private/bash-suid", setuid, bashBytes)
+	if ex, reason := scan(env.Target()); ex {
+		t.Fatalf("setuid binaries under a 0700 parent dir must be suppressed: %s", reason)
+	}
+}

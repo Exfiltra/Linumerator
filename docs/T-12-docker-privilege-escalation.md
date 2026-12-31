@@ -3,7 +3,8 @@
 ATT&CK: TA0004. Package: `checks/pkg/docker`.
 
 Covers privilege escalation and container escape through container runtime
-sockets, `docker` group membership, and privileged containers. Despite the file
+sockets, `docker` group membership, privileged containers, and a world-traversable
+Docker data-root (CVE-2021-41091). Despite the file
 name, it is not limited to Docker: Podman, containerd (including k3s), CRI-O and
 cri-dockerd are checked too.
 
@@ -28,7 +29,7 @@ cri-dockerd are checked too.
    - **CRI-O** — `/run/crio/crio.sock`, `/var/run/crio/crio.sock`
    - **cri-dockerd** — `/run/cri-dockerd.sock`, `/var/run/cri-dockerd.sock`
 
-   Each prints a runtime-specific abuse command (`docker run`, `podman --url`,
+   Each prints a runtime-specific exploit command (`docker run`, `podman --url`,
    `ctr -a`, `crictl --runtime-endpoint`).
 
    **Stale sockets are skipped (`socketStale`).** A socket file left behind by a
@@ -131,13 +132,84 @@ cri-dockerd are checked too.
 
      The escape is a host-disk mount of that device.
 
+5. **World-traversable Docker data-root (`overlay2TraversalFindings`, CVE-2021-41091).**
+   When the Docker data-root's `overlay2` tree can be traversed by a non-root host
+   user, the per-layer `diff` directories (a running container's writable layer and
+   the read-only image layers) are reachable on the host. A SUID-root binary stored
+   in a layer — one a container wrote (`chown root:root; chmod 4755`), or one that
+   ships SUID in the image (`/bin/su`, `/usr/bin/sudo`, `mount`) — is then executable
+   straight from the host path: the kernel honours the setuid bit, so the user becomes
+   host root. This was exploited on **MonitorsTwo** (`marcus` → host root).
+
+   The data-roots inspected are the default `/var/lib/docker` plus any `data-root`
+   (or legacy `graph`) in `/etc/docker/daemon.json` and any `--data-root`/`--graph`/
+   `-g` on the running `dockerd` command line (`dockerDataRoots`,
+   `dockerdDataRootFromCmdline`). For each `<data-root>/overlay2` that is a directory:
+   - **CRITICAL (confirmed).** The shared set-id walk (`probe.SetIDFiles`) is filtered
+     to files under this `overlay2` subtree. A **SUID** (`SetUID`), **uid-0-owned**,
+     **world-executable** (`0o001`) regular file whose containing mount does not carry
+     `nosuid`, that a non-root audience can reach (`probe.Reach(f, Audience{World:true},
+     "root")`), is a usable path to host root right now. One finding per data-root,
+     naming the file; actor is the reached scope ("any user on the system"), gains root.
+   - **LOW unconfirmed.** No such binary is present, but a layer's `diff` directory is
+     itself traversable by a non-root user (`probe.Reach(diff, World, root)`). The CVE
+     condition (the directory exposure) is real; no executable SUID-root file lives
+     there yet, so the word "unconfirmed" is used and severity is LOW.
+
+   The verdict is derived from the **actual directory modes** via `probe.Reach`, never
+   from the Docker version. Stock Docker keeps `overlay2` and each `<id>` layer `0700
+   root:root`, which blocks the traversal (verified live on Docker 18.09.7: a low-priv
+   user gets `EACCES` on the `diff`, so nothing is reported even though the layers hold
+   SUID binaries). The fix for CVE-2021-41091 shipped in **Docker 20.10.9 / Moby
+   20.10.9**; a manual `chmod` or a backport is judged on its real modes either way.
+
+6. **Daemon endpoints beyond the fixed socket paths (`scanDaemonListeners`,
+   `listeners.go`).** A rootful daemon reachable over an unauthenticated endpoint
+   is the same root path as a world-writable `docker.sock`. Endpoints are read
+   from configuration and `/proc` only — the running daemon's
+   `/proc/<pid>/cmdline` (`-H` / `--host`, both `-H x` and `--host=x` forms,
+   repeated), `/etc/docker/daemon.json` `"hosts"`, and the systemd `docker.service`
+   `ExecStart` (unit plus any `.conf` drop-in; a later `ExecStart=` reset wins) —
+   **no connection is ever made to the daemon API**. `fd://` (systemd socket
+   activation) resolves to `/run/docker.sock`, already a fixed socket, and is
+   ignored. Each endpoint is deduplicated against the fixed sockets via `seenReal`.
+   - **TCP listeners (`tcpListenerFinding`).** Reported when the daemon has **no
+     TLS client verification** — `--tlsverify` absent/false, and `daemon.json`
+     `"tlsverify"` not `true`. `--tls` **alone** (encryption without client
+     authentication) does *not* count as verification. The port must be in
+     **LISTEN** state in `/proc/net/tcp` or `/proc/net/tcp6` (`listeningTCPPorts`);
+     a configured host with nothing listening is reported **LOW/inert**, never a
+     live path. A live no-TLS listener is **HIGH**: `any local user` (and, when
+     bound to a non-loopback address such as `0.0.0.0`, any host that can route to
+     it — stated in the evidence) can drive the API. Gains root for a rootful
+     daemon; a `podman system service` running as a non-root UID gains that user.
+     `confirm:` is `curl -s http://HOST:PORT/_ping`; `exploit:` is
+     `docker -H tcp://HOST:PORT run -v /:/mnt --rm -it alpine chroot /mnt sh` (a
+     `0.0.0.0`/`::` bind prints a routable `127.0.0.1` in the two commands). It is
+     **HIGH, not the computed CRITICAL**, because the API's authorization cannot be
+     confirmed from files alone (the tool never connects) — an authorization plugin
+     could in principle gate it.
+   - **Custom Unix sockets (`customSocketFinding`).** A `-H unix:///path` socket
+     outside the fixed list runs through the **same** owner/group/ACL/world-write +
+     traversal + staleness logic as the fixed sockets: a non-root writer yields the
+     daemon's identity (**CRITICAL** root for a root-owned socket, **HIGH** gaining
+     the owner for a rootless daemon's non-root-owned socket). A stock `0660
+     root:<group>` custom socket with no non-root group members stays quiet.
+   - **Podman `system service` (`podmanServiceEndpoints`).** A running
+     `podman system service tcp://...` / `unix://...` is parsed from the podman
+     command line; Podman's API has no TLS, so any reachable listener is reported,
+     attributed to the UID the podman process runs as (`/proc/<pid>/status`).
+
 Findings are sorted by path then evidence and de-duplicated.
 
 ## Severity
 No explicit `Sev` on the socket/group findings — each has an actor and `Gains`,
 so the computed severity is **CRITICAL** for a root-granting path and **HIGH** for
 a rootless-Podman user-to-user path. The mounted-socket and privileged-container
-escape findings set `Sev: probe.SevCritical` explicitly (`Gains: host root`).
+escape findings set `Sev: probe.SevCritical` explicitly (`Gains: host root`). The
+confirmed overlay2-traversal finding sets `Sev: probe.SevCritical`; the unconfirmed
+latent one sets `Sev: probe.SevLow` explicitly (its `Gains: root` would otherwise
+compute CRITICAL).
 
 ## Not reported
 - No runtime installed / no socket present.
@@ -178,6 +250,22 @@ escape findings set `Sev: probe.SevCritical` explicitly (`Gains: host root`).
   denies even `stat` of the socket, and `connect` returns `EACCES` (verified on
   CentOS 10). Nothing is reported, which is correct: the escape needs
   `--security-opt label=disable` or `--privileged`.
+- A **stock (`0700 root:root`) Docker data-root / `overlay2`**: a non-root user
+  cannot traverse into the layer tree, so a SUID-root binary stored in a container
+  layer is unreachable (verified live on Docker 18.09.7: `EACCES` on the `diff`).
+  Reported only when the traversal chain is actually world-open (CVE-2021-41091).
+- A SUID file in a container layer that is **not world-executable** (`4750`), **not
+  SUID-root** (SGID-only, or SUID to a non-zero uid), or on a **`nosuid`** data-root
+  mount: no non-root user can execute it as root, so it is not a confirmed path (the
+  traversable `diff` may still raise the LOW unconfirmed signal).
+- A **non-root `/home/*` bind mount without `nosuid` into an unremapped-root
+  container** (the GoodGames pre-exploitation condition). Predicting this before the
+  attacker writes a SUID-root file would require enumerating container mount
+  namespaces / the daemon API (an active probe the tool avoids, §7) and carries real
+  false-positive risk — a non-root-owned read-write bind mount is common and benign
+  until such a file exists. The **realized** artifact — a SUID-root binary left in a
+  non-root user's reachable directory — is reported by **T-04** (the set-id walk),
+  whatever its origin (bind mount, NFS, copy). See *Known limits*.
 - A **non-root user inside a `--privileged` container** (e.g. `--user
   65534:65534`): its `CapEff` is `0`, so it cannot `mount(2)`, and the host disk
   nodes are `0660 root:disk`. Verified on Docker (AppArmor `unconfined`) and Podman
@@ -198,7 +286,8 @@ Assumed: `/usr/bin/docker` exists; `/etc/group` has `docker:x:998:alice`; no
       severity: CRITICAL
       effect: start a container that mounts the host filesystem and become root
       who:    user alice -> root
-      abuse:  docker run -v /:/mnt --rm -it alpine chroot /mnt sh   # then: passwd root, or edit /mnt/etc/sudoers
+      abuse:  remove the user from the docker group, or restrict access to the runtime socket
+      exploit:  docker run -v /:/mnt --rm -it alpine chroot /mnt sh   # then: passwd root, or edit /mnt/etc/sudoers
 ```
 
 ### Positive — writable rootful Podman socket
@@ -208,7 +297,8 @@ Assumed: `/run/podman/podman.sock` is a `0666` Unix socket.
       severity: CRITICAL
       effect: talk to the rootful Podman API socket to start a container mounting the host filesystem and become root
       who:    any user on the system -> root
-      abuse:  podman --url unix:///run/podman/podman.sock run -v /:/mnt --rm -it alpine chroot /mnt sh   # or via curl --unix-socket /run/podman/podman.sock
+      abuse:  restrict write access: chown root:root /run/podman/podman.sock && chmod go-w /run/podman/podman.sock (or remove it)
+      exploit:  podman --url unix:///run/podman/podman.sock run -v /:/mnt --rm -it alpine chroot /mnt sh   # or via curl --unix-socket /run/podman/podman.sock
 ```
 
 ### Positive — non-root-owned daemon socket (HIGH, gains the owner)
@@ -218,7 +308,8 @@ Assumed: a rootless daemon's `/var/run/docker.sock` is `0666` and owned by `ci`.
       severity: HIGH
       effect: talk to the Docker daemon running as ci (socket owned by ci) and execute commands with ci's privileges
       who:    any user on the system -> ci
-      abuse:  docker run -v /:/mnt --rm -it alpine chroot /mnt sh   # runs with ci's privileges, not root
+      abuse:  restrict write access: chown root:root /var/run/docker.sock && chmod go-w /var/run/docker.sock (or remove it)
+      exploit:  docker run -v /:/mnt --rm -it alpine chroot /mnt sh   # runs with ci's privileges, not root
 ```
 
 ### Positive — rootless Podman socket (user-to-user, HIGH)
@@ -230,7 +321,8 @@ Assumed: `/run/user/1001` is loosened to `0755` and `bob`'s
       severity: HIGH
       effect: talk to bob's Podman API socket to start a container bind-mounting bob's files and execute commands as bob
       who:    any user on the system -> bob
-      abuse:  podman --url unix:///run/user/1001/podman/podman.sock run -v /:/mnt --rm -it alpine chroot /mnt sh   # runs with bob's host privileges
+      abuse:  restrict write access: chown root:root /run/user/1001/podman/podman.sock && chmod go-w /run/user/1001/podman/podman.sock (or remove it)
+      exploit:  podman --url unix:///run/user/1001/podman/podman.sock run -v /:/mnt --rm -it alpine chroot /mnt sh   # runs with bob's host privileges
 ```
 
 ### Positive — privileged container escape (run from inside the container)
@@ -239,7 +331,9 @@ Assumed: `/run/user/1001` is loosened to `0755` and `bob`'s
       severity: CRITICAL
       effect: mount the host disk /dev/vda and modify the host root filesystem
       who:    container root -> host root
-      abuse:  lsblk /dev/vda   # pick the host root partition, then: mkdir -p /mnt/host && mount /dev/<partition> /mnt/host && chroot /mnt/host sh
+      abuse:  do not run privileged containers or expose host block devices to them
+      confirm:  grep CapEff /proc/self/status   # CAP_SYS_ADMIN in the host userns = privileged
+      exploit:  lsblk /dev/vda   # pick the host root partition, then: mkdir -p /mnt/host && mount /dev/<partition> /mnt/host && chroot /mnt/host sh
 ```
 
 ### Positive — host runtime socket mounted into a container
@@ -254,7 +348,21 @@ group), although the group's members can still connect.
       severity: CRITICAL
       effect: talk to the host Docker daemon from inside the container to mount the host root filesystem and escape to host root
       who:    container root and members of group gid 129 -> host root
-      abuse:  docker run -v /:/mnt --rm -it alpine chroot /mnt sh   # then: passwd root, or edit /mnt/etc/sudoers
+      abuse:  remove the user from the docker group, or restrict access to the runtime socket
+      exploit:  docker run -v /:/mnt --rm -it alpine chroot /mnt sh   # then: passwd root, or edit /mnt/etc/sudoers
+```
+
+### Positive — world-traversable Docker data-root (CVE-2021-41091)
+Live output on Ubuntu 16.04 / Docker 18.09.7 after a container's layer chain was
+loosened to world-traversable (`chmod o+x` on `overlay2` and the `<id>` layer); a
+non-root user ran the layer's SUID-root binary and became uid 0.
+```
+[!] /var/lib/docker/overlay2 the Docker data-root is traversable by a non-root user, exposing a SUID-root binary from a container layer on the host (CVE-2021-41091): /var/lib/docker/overlay2/<id>/diff/tmp/rootbb (4755 suid root:root)
+      severity: CRITICAL
+      effect: execute the container layer's SUID-root binary directly on the host and become root
+      who:    any user on the system -> root
+      abuse:  remove the setuid bit and rebuild the image without it; restrict the Docker data-root
+      exploit:  /var/lib/docker/overlay2/<id>/diff/tmp/rootbb   # SUID-root: run it on the host (e.g. with -p for a shell) to become root
 ```
 
 ### Clean
@@ -271,11 +379,20 @@ false  T-12   Container runtime privilege escalation (Docker, Podman, containerd
 This check never returns `probe.Unavailable`. `error` only appears if it panics.
 
 ## Confirm by hand
+
+The scanner prints a per-finding `confirm:` line: `namei -l <path>`, which lists the mode and
+owner of every component on the way to the target — confirming its writability and the
+searchability of each parent directory (reachability) in one command.
+
 `getent group docker`; `id <user>`;
 `ls -l /var/run/docker.sock /run/podman/podman.sock /run/containerd/containerd.sock /run/crio/crio.sock`
 (the first character should be `s`); inside a container
 `grep -E 'Cap|Seccomp' /proc/self/status`, `cat /proc/self/uid_map`,
-`cat /proc/self/attr/current`, and `ls -l /dev/sd* /dev/vda* /dev/nvme*`.
+`cat /proc/self/attr/current`, and `ls -l /dev/sd* /dev/vda* /dev/nvme*`. For the
+data-root traversal: `ls -ld /var/lib/docker /var/lib/docker/overlay2` (the stock
+mode is `0700`/`0711 root:root`); a world-traversable tree is reachable as
+`namei -m /var/lib/docker/overlay2/<id>/diff/<suid-binary>` shows `o+x` all the way
+down.
 
 ## Exploit
 Each finding prints the exact command. For the privileged-container path,
@@ -286,15 +403,19 @@ Remove users from the `docker` group (`gpasswd -d <user> docker`); keep daemon
 sockets `0660 root:<group>` and restrict the group to trusted admins; consider
 rootless Docker/Podman. Do not bind-mount a host runtime socket into a container,
 and do not run containers `--privileged` unless required. `userns-remap` alone
-does not fix docker-group membership.
+does not fix docker-group membership. Keep the Docker data-root and `overlay2`
+tree `0700 root:root` (Docker ≥ 20.10.9 does by default — CVE-2021-41091); do not
+loosen them, and do not bind-mount a non-root-owned host directory into a
+container running as unmapped root without `nosuid`.
 
 ## Known limits
-- Only the socket paths listed above are checked. TCP (`-H tcp://`) daemon
-  endpoints and LXD/Incus sockets are not covered.
+- Beyond the fixed socket paths, the daemon's own configured endpoints are now
+  discovered (step 6): `-H tcp://` TCP listeners and `-H unix:///custom.sock`
+  sockets. LXD/Incus sockets are still not covered.
 - The userns-remap note is a substring match on `daemon.json`; it only changes
   the evidence text, never the verdict.
 - Admin users (members of `sudo`/`wheel`) in the docker group are still reported;
-  T-15 excludes them.
+  T-14 excludes them.
 - Docker-group membership comes from `/etc/group` and `/etc/passwd` only (no
   LDAP/SSSD).
 - The privileged-container check keys on `CAP_SYS_ADMIN` plus a visible host disk;
@@ -322,6 +443,23 @@ does not fix docker-group membership.
 - A host socket owned by a non-root user and mounted into that user's rootless
   container (a container-to-host-user escape to that UID) is not reported: the
   UID it maps to is not resolved.
+- The overlay2-traversal check reports only the **Docker** data-root (`/var/lib/docker`
+  and configured overrides). Podman/CRI-O storage (`/var/lib/containers/storage/overlay`)
+  is not inspected for the same traversal weakness.
+- The confirmed overlay2 finding needs the scanner to **enumerate** the layer tree,
+  which requires read (not just traverse) permission on the directories. A `0711`
+  data-root grants traverse but not list, so a scan run **as a low-privilege user**
+  cannot walk it and misses the finding (verified live). The scanner's normal root
+  vantage reports it correctly; this is the same documented incompleteness of a
+  low-privilege run as T-04's set-id walk.
+- Only **SUID-root** (uid 0) layer binaries are treated as a root path. An SGID-root
+  binary (group-id only) grants the group's identity, which is not uid 0, and is not
+  reported as a root path.
+- The GoodGames bind-mount condition (a non-root-owned host directory bind-mounted
+  without `nosuid` into an unmapped-root container) is **not** detected before the
+  attacker materialises a SUID-root file in it: doing so soundly would need active
+  container/daemon introspection with real false-positive risk. The realized SUID-root
+  file is covered by T-04 instead.
 - For a mounted host socket on a **read-only** bind mount (`-v sock:sock:ro`),
   the read-only-mount gate in `t.Writable` drops the socket's group from the
   actor, although `connect(2)` on a Unix socket ignores `ro` and the group's
@@ -368,5 +506,23 @@ does not fix docker-group membership.
 - `TestMountedSocketInUserNamespacedContainerIsQuiet` — `uid_map` `0 1001 1`; a mounted socket that shows as root-owned → quiet, no host-root claim.
 - `TestDockerGroupStaleSocketFallsBackToUnitCheck` — a stale `0660 root:docker` socket with no enabled unit → the docker-group member is quiet; with `docker.socket` enabled → reported.
 - `TestCapSysAdminUnderConfinedSELinuxContainerTypesIsQuiet` — `container_t`, `container_init_t`, `container_engine_t`, `container_kvm_t` and a `container_runtime_tmpfs_t` substring trap stay quiet.
+- `TestOverlay2WorldTraversableWithSuidRootIsCritical` — world-traversable `overlay2` chain + a `4755` uid-0 layer binary → CRITICAL, names the file and CVE-2021-41091.
+- `TestOverlay2DefaultModeIsQuiet` — stock `0700` `overlay2` with a SUID binary inside → quiet (traversal blocked).
+- `TestOverlay2TraversableNoSuidIsLowUnconfirmed` — traversable `diff` with no SUID binary → LOW unconfirmed, not CRITICAL.
+- `TestOverlay2SuidNotWorldExecIsNotCritical` — a `4750` (not world-exec) layer binary → not a confirmed root path.
+- `TestOverlay2DataRootFromDaemonJSON` — a non-default `data-root` from `daemon.json` is inspected.
+- `TestOverlay2NosuidMountNeutralisesCritical` — a `nosuid` data-root mount kills the setuid bit → not CRITICAL.
+
+- `TestDockerTCPWithoutTLSReportedHigh` — `dockerd -H tcp://127.0.0.1:2375` (listening, no TLS) → HIGH, with the `_ping` confirm and `docker -H tcp://` exploit.
+- `TestDockerTCPFlagEqualsFormParsed` — `--host=tcp://0.0.0.0:2375` parses; a non-loopback bind notes remote reachability and the printed commands target `127.0.0.1`.
+- `TestDockerTCPWithTLSVerifyIsQuiet` — a TCP endpoint behind `--tlsverify` → quiet.
+- `TestDockerTCPConfiguredButNotListeningIsInert` — a `daemon.json` tcp host with nothing listening → LOW/inert, not HIGH.
+- `TestDockerTCPFromDaemonJSONHostsReported` — a tcp host from `daemon.json` `"hosts"` → reported.
+- `TestDockerCustomUnixSocket0666Reported` — a `0666` `-H unix:///srv/.../docker.sock` → CRITICAL (gains root), `docker -H unix://` exploit.
+- `TestDockerCustomUnixSocketStockModeIsQuiet` — a `0660 root:docker` custom socket, empty group → quiet (negative control).
+- `TestDockerCustomUnixSocketResolvingToFixedNotDoubleReported` — `-H unix:///var/run/docker.sock` is not reported twice.
+- `TestDockerExecStartDropInTCPReported` — a tcp host from a systemd `ExecStart` drop-in (reset + new value) → reported.
+- `TestPodmanSystemServiceTCPReported` — a rootful `podman system service tcp://...` listener → reported, with the `podman --url tcp://` exploit.
+- `TestNoDaemonListenersWhenDockerAbsentIsClean` — a listening port but no Docker installed → clean (gated by `dockerInstalled`).
 
 Socket tests use `probetest.Env.Socket`, which creates a real listening Unix socket.

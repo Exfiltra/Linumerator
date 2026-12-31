@@ -1,12 +1,12 @@
-# T-25 — Writable binaries and interpreter scripts of running processes
+# T-22 — Writable binaries and interpreter scripts of running processes
 
 ATT&CK: T1574 (Hijack Execution Flow). Package: `checks/pkg/procprograms`.
 
 ## What it looks for
-Cron (T-07), systemd (T-08) and SysV/inetd (T-24) cover services named in a unit
+Cron (T-07), systemd (T-08) and SysV/inetd (T-21) cover services named in a unit
 or crontab. Vendor agents, supervisor workers and custom root loops, however,
 often run a binary or script from `/opt`, `/srv` or `/usr/local` that no unit or
-crontab names directly. T-25 walks `/proc/<pid>` for live processes and, for each,
+crontab names directly. T-22 walks `/proc/<pid>` for live processes and, for each,
 inspects the program it is actually running:
 
 1. **Executable** — the real binary behind `/proc/<pid>/exe`. Reported when the
@@ -21,6 +21,18 @@ inspects the program it is actually running:
    path is resolved against `/proc/<pid>/cwd` when relative. Only the **first
    positional** script argument is ever taken; inline code and data arguments are
    never treated as files.
+
+3. **Python interpreter library-path hijack** (`pythonInvocation` →
+   `probe.Target.PythonHijackFindings`, shared with T-07/T-08). When the running process
+   is a CPython interpreter executing a script, the interpreter's loadable modules are
+   inspected: a writable stdlib module it loads (the script's top-level `import`s plus
+   the startup set), a writable `.pth` file in a site directory, and a writable
+   `sys.path` directory. The script path is subject to the same `viaProcFS` and
+   PrivateTmp guards as any other target before it is read for its imports. The version
+   gate (stdlib modules frozen on CPython 3.11+ are not reported; an undetermined version
+   reports nothing) is applied in the shared helper, from the real `/proc/<pid>/exe`
+   interpreter path (or `argv[0]` in a non-root scan). See
+   `checks/probe/interpimports.go`.
 
 Each finding escalates to the process's **effective UID** (`/proc/<pid>/status`
 `Uid:` second field, falling back to the owner of `/proc/<pid>`): root processes
@@ -99,8 +111,8 @@ collapse to one (`seenTarget` + `probe.Dedupe`).
   (`hidepid=1/2`) and no finding was already confirmed, the check returns
   `probe.Unavailable` (`error`, never a silent `false`) advising a root re-run.
 
-Only a program writable or replaceable by a non-root audience (with CHANGE-10
-reachability and CHANGE-18 group suppression) is reported; stock `0755 root:root`
+Only a program writable or replaceable by a non-root audience (with reachability
+and group suppression) is reported; stock `0755 root:root`
 binaries and scripts stay quiet.
 
 ## Known limits
@@ -149,14 +161,15 @@ Assumed: `/opt/custom/daemon` is `0755` but `/opt/custom` is `0777`.
       severity: CRITICAL
       effect: is the executable of running process daemon (PID 230, running as root); rename and replace it via its writable directory so the replacement runs as root on next start
       who:    any user on the system -> root
-      abuse:  mv /opt/custom/daemon /opt/custom/daemon.bak && cp /path/to/payload /opt/custom/daemon && chmod +x /opt/custom/daemon   # writable directory /opt/custom allows replacing the running binary even while mapped
+      abuse:  restrict write access to /opt/custom: chown root:root /opt/custom && chmod go-w /opt/custom
+      exploit:  mv /opt/custom/daemon /opt/custom/daemon.bak && cp /path/to/payload /opt/custom/daemon && chmod +x /opt/custom/daemon   # writable directory /opt/custom allows replacing the running binary even while mapped
 ```
 
 ### Clean
 Read-only root daemons and scripts (even with writable data arguments) produce no
 finding:
 ```
-false  T-25   Writable binaries and interpreter scripts of running processes
+false  T-22   Writable binaries and interpreter scripts of running processes
 ```
 
 ### Error
@@ -165,6 +178,11 @@ false  T-25   Writable binaries and interpreter scripts of running processes
 ```
 
 ## Confirm by hand
+
+The scanner prints a per-finding `confirm:` line: `namei -l <path>`, which lists the mode and
+owner of every component on the way to the target — confirming its writability and the
+searchability of each parent directory (reachability) in one command.
+
 `ls -l /proc/<pid>/exe`; `tr '\0' ' ' < /proc/<pid>/cmdline`;
 `ps -o pid,euser,cmd -p <pid>`; `ls -ld <program> $(dirname <program>)`.
 
@@ -192,11 +210,11 @@ Make the binary/script and its directory owned by root and not writable by other
   and the non-root view (no `exe` link, `argv[0]`) (L-02).
 - `TestProcRelativePathsNeverResolvedByScanner` — `/dev/fd/3`, `/dev/stdin`,
   `/proc/self/fd/3`, `/proc/1/fd/3`, a symlink into `/proc/self/fd`, and `argv[0]`
-  `/proc/self/exe` are never stat'ed; a `/dev/shm` script is still reported (S-01).
+  `/proc/self/exe` are never stat'ed; a `/dev/shm` script is still reported.
 - `TestAttachedAndClusteredInlineCodeNotMistakenForScript` — attached/clustered
   inline code for python, perl, ruby, node, php, lua and `perl/ruby -S` never report
   the trailing data file or a cwd decoy; clustered flags and attached/separate
-  option values still find the real script (S-02).
+  option values still find the real script.
 - `TestLongOptionsAndValueFlagsNeverShiftTheScript` — php `--run=`/`--process-*=`,
   node value/unknown long options, python2 `-Q`, ruby `-X`/`--encoding`/
   `--crash-report`, unknown long options never report the data file; `php
@@ -218,3 +236,5 @@ Make the binary/script and its directory owned by root and not writable by other
 - `TestNonRootProcessEscalatesToThatUserHigh` — non-root process writable script → HIGH gaining that account.
 - `TestWorkerPoolDeduplicatedToSingleFinding` — duplicate worker PIDs → one finding.
 - `TestHidePIDNonRootReturnsUnavailable` — hidepid for non-root with nothing visible → Unavailable (error).
+- `TestProcPythonStdlibModuleHijack` — a running python3.12 process + writable non-frozen stdlib module → reported; the writable frozen `os.py` is not.
+- `TestProcPythonCleanStdlibQuiet` — a read-only stdlib module imported by the process → clean.

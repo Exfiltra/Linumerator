@@ -108,7 +108,7 @@ func TestStickyScratchDirWithRootOwnedSetuid(t *testing.T) {
 }
 
 func TestWritableSystemBinDirNotReportedByT05(t *testing.T) {
-	// #7: a writable system bin directory is T-16's (pathdirs) finding - reporting it
+	// #7: a writable system bin directory is T-15's (pathdirs) finding - reporting it
 	// here too duplicates it, and the "swap the setuid binary to gain root" mechanism
 	// that framing implied is mechanically wrong (the replacement is attacker-owned).
 	// T-05 must no longer report the directory itself.
@@ -118,7 +118,7 @@ func TestWritableSystemBinDirNotReportedByT05(t *testing.T) {
 
 	if exploitable, reason := scan(env.Target()); exploitable &&
 		strings.Contains(reason, "/usr/bin") && strings.Contains(reason, "can be replaced") {
-		t.Fatalf("T-05 must not report a writable bin dir (that is T-16's job): %s", reason)
+		t.Fatalf("T-05 must not report a writable bin dir (that is T-15's job): %s", reason)
 	}
 }
 

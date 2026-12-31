@@ -626,3 +626,43 @@ func TestLongOptionsAndValueFlagsNeverShiftTheScript(t *testing.T) {
 		}
 	}
 }
+
+// --- Cluster 4: Python interpreter library-path hijack by a running process ---
+
+func TestProcPythonStdlibModuleHijack(t *testing.T) {
+	env := probetest.New(t).
+		WithUsers(map[string]int{"root": 0}).
+		WithGroups(map[string]int{"root": 0}).
+		Mkdir("/usr/lib/python3.12", 0o755).
+		Write("/usr/lib/python3.12/os.py", 0o644, "# os\n").
+		Write("/usr/lib/python3.12/ftplib.py", 0o666, "# writable\n").
+		Write("/opt/j.py", 0o644, "import ftplib\n").
+		Write("/proc/300/comm", 0o444, "python3.12\n").
+		Write("/proc/300/status", 0o444, "Uid:\t0\t0\t0\t0\n").
+		Write("/proc/300/cmdline", 0o444, "/usr/bin/python3.12\x00/opt/j.py\x00").
+		Symlink("/usr/bin/python3.12", "/proc/300/exe")
+	ex, reason := scan(env.Target())
+	if !ex || !strings.Contains(reason, "/usr/lib/python3.12/ftplib.py") {
+		t.Fatalf("proc python stdlib hijack missed: %v %q", ex, reason)
+	}
+	if strings.Contains(reason, "/usr/lib/python3.12/os.py") {
+		t.Fatalf("frozen os.py (py3.12) must not be reported: %q", reason)
+	}
+}
+
+func TestProcPythonCleanStdlibQuiet(t *testing.T) {
+	env := probetest.New(t).
+		WithUsers(map[string]int{"root": 0}).
+		WithGroups(map[string]int{"root": 0}).
+		Mkdir("/usr/lib/python3.12", 0o755).
+		Write("/usr/lib/python3.12/os.py", 0o644, "# os\n").
+		Write("/usr/lib/python3.12/ftplib.py", 0o644, "# read-only\n").
+		Write("/opt/j.py", 0o644, "import ftplib\n").
+		Write("/proc/300/comm", 0o444, "python3.12\n").
+		Write("/proc/300/status", 0o444, "Uid:\t0\t0\t0\t0\n").
+		Write("/proc/300/cmdline", 0o444, "/usr/bin/python3.12\x00/opt/j.py\x00").
+		Symlink("/usr/bin/python3.12", "/proc/300/exe")
+	if ex, reason := scan(env.Target()); ex {
+		t.Fatalf("read-only python stdlib must be clean: %q", reason)
+	}
+}

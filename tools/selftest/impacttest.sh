@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # impacttest.sh — Automated end-to-end validation harness for ALL 20 Linumerator
-# checks (T-01..T-23). For each check and its distinct sub-vectors, it:
+# checks (T-01..T-20). For each check and its distinct sub-vectors, it:
 #   1. Plants the real misconfiguration (plus selected negative controls)
 #   2. Runs the scanner and verifies the check output section (SCAN)
 #   3. Executes a benign, non-destructive OS-level verification as the stated
@@ -64,7 +64,7 @@ U_LOW=stimp_low
 U_VIC=stimp_vic
 U_MEM=stimp_mem
 
-ALL_CHECKS="T-01,T-02,T-03,T-04,T-05,T-06,T-07,T-08,T-09,T-10,T-11,T-12,T-13,T-15,T-16,T-17,T-18,T-20,T-21,T-23"
+ALL_CHECKS="T-01,T-02,T-03,T-04,T-05,T-06,T-07,T-08,T-09,T-10,T-11,T-12,T-13,T-14,T-15,T-16,T-17,T-18,T-19,T-20"
 
 say() { printf '%s\n' "$*"; }
 hd()  { printf '\n==== %s ====\n' "$*"; }
@@ -482,15 +482,15 @@ if want T-07; then
   fi
 fi
 
-# --- T-08 writable systemd services (and T-18e inline secret) ----------------
-if want T-08 || want T-18; then
+# --- T-08 writable systemd services (and T-17e inline secret) ----------------
+if want T-08 || want T-17; then
   mkdir -p "$ROOT/t08"; chmod 0755 "$ROOT/t08"
   printf '#!/bin/sh\n: stimp_t08a\n' > "$ROOT/t08/t08a.sh"
   chown root:root "$ROOT/t08/t08a.sh"; chmod 0777 "$ROOT/t08/t08a.sh"
 
   cat > /etc/systemd/system/stimp_t08a.service <<EOF
 [Unit]
-Description=linumerator impact test T-08a and T-18e
+Description=linumerator impact test T-08a and T-17e
 [Service]
 Type=oneshot
 ExecStart=$ROOT/t08/t08a.sh
@@ -576,8 +576,8 @@ if want T-13; then
   printf '%s/t13 127.0.0.1(rw,sync,no_subtree_check,no_root_squash)\n' "$ROOT" >> /etc/exports
 fi
 
-# --- T-15 privileged groups (disk, adm, shadow; staff runs in Phase B) -------
-if want T-15; then
+# --- T-14 privileged groups (disk, adm, shadow; staff runs in Phase B) -------
+if want T-14; then
   gpasswd -a "$U_MEM" disk >/dev/null 2>&1 || true
   gpasswd -a "$U_MEM" adm  >/dev/null 2>&1 || true
   printf 'STIMP_ADM_CANARY_%s\n' "$NONCE" > /var/log/stimp_t15_adm.log
@@ -589,16 +589,16 @@ if want T-15; then
   fi
 fi
 
-# --- T-16 writable PATH directories ------------------------------------------
-if want T-16; then
+# --- T-15 writable PATH directories ------------------------------------------
+if want T-15; then
   chmod 0777 /usr/local/sbin
   mkdir -p "$ROOT/t16bin"; chmod 0777 "$ROOT/t16bin"
   printf 'export PATH="%s/t16bin:.:$PATH"\n' "$ROOT" > /etc/profile.d/stimp_t16_path.sh
   chmod 0644 /etc/profile.d/stimp_t16_path.sh
 fi
 
-# --- T-17 doas configuration (T-17b writable doas.conf runs in Phase B) ------
-if want T-17; then
+# --- T-16 doas configuration (T-16b writable doas.conf runs in Phase B) ------
+if want T-16; then
   cat > /etc/doas.conf <<EOF
 permit nopass $U_SUDO as root
 permit nopass $U_SUDO as $U_VIC
@@ -609,8 +609,8 @@ EOF
   chmod 0644 /etc/doas.conf
 fi
 
-# --- T-18 exposed credentials ------------------------------------------------
-if want T-18; then
+# --- T-17 exposed credentials ------------------------------------------------
+if want T-17; then
   mkdir -p "$ROOT/t18"; chmod 0755 "$ROOT/t18"
   ssh-keygen -q -t ed25519 -N '' -f "$ROOT/t18/id_ed25519" <<<y >/dev/null 2>&1 || \
     ssh-keygen -q -t rsa -b 2048 -N '' -f "$ROOT/t18/id_ed25519" <<<y >/dev/null 2>&1
@@ -631,7 +631,7 @@ if want T-18; then
   chown "$U_VIC:$U_VIC" "$VIC_HOME/.bash_history"
   chmod 0644 "$VIC_HOME/.bash_history"
 
-  # Spawn a harmless process with an inline secret in argv (T-18f)
+  # Spawn a harmless process with an inline secret in argv (T-17f)
   cat > "$ROOT/t18/stimp_proc.sh" <<'EOF'
 #!/bin/sh
 echo "$$" > "$1"
@@ -659,7 +659,7 @@ fi
 if want T-03; then
   SCAN_ADM="$(run_scan "$U_ADM" phaseA_adm)"
 fi
-if want T-01 || want T-18; then
+if want T-01 || want T-17; then
   SCAN_LOW="$(run_scan "$U_LOW" phaseA_low)"
 fi
 say "Phase A scans complete."
@@ -1097,11 +1097,11 @@ if want T-13; then
   record_result T-13 "T-13a NFS no_root_squash" "$s" "$i" "$n"
 fi
 
-# --- T-15 verification (disk, adm, shadow) -----------------------------------
-if want T-15; then
-  # T-15a: disk group
+# --- T-14 verification (disk, adm, shadow) -----------------------------------
+if want T-14; then
+  # T-14a: disk group
   s=FAIL; i=SKIP; n=""
-  scan_has "$SCAN_ROOT" T-15 "account $U_MEM is in the disk group" && s=PASS || n="scan missing disk group"
+  scan_has "$SCAN_ROOT" T-14 "account $U_MEM is in the disk group" && s=PASS || n="scan missing disk group"
   root_dev="$(findmnt -no SOURCE --nofsroot / 2>/dev/null || true)"
   if [ -n "$root_dev" ] && [ -b "$root_dev" ]; then
     if as_user "$U_MEM" "dd if='$root_dev' bs=512 count=1 of=/dev/null" >/dev/null 2>&1 && \
@@ -1113,12 +1113,12 @@ if want T-15; then
   else
     n="${n:+$n; }root device '$root_dev' not a readable block device"
   fi
-  record_result T-15 "T-15a disk group" "$s" "$i" "$n"
+  record_result T-14 "T-14a disk group" "$s" "$i" "$n"
 
-  # T-15b: adm group + vendor default negative check
+  # T-14b: adm group + vendor default negative check
   s=FAIL; i=FAIL; n=""
   vendor="syslog"; [ "$DEB" -eq 0 ] && vendor="adm"
-  if scan_has "$SCAN_ROOT" T-15 "account $U_MEM is in the adm group" && scan_lacks "$SCAN_ROOT" T-15 "account $vendor is in the adm group"; then
+  if scan_has "$SCAN_ROOT" T-14 "account $U_MEM is in the adm group" && scan_lacks "$SCAN_ROOT" T-14 "account $vendor is in the adm group"; then
     s=PASS
   else n="scan adm check or vendor-default suppression failed"; fi
   if [ "$(stat -c '%G' /var/log/stimp_t15_adm.log 2>/dev/null)" = "adm" ]; then
@@ -1129,51 +1129,51 @@ if want T-15; then
   else
     i=SKIP; n="${n:+$n; }adm group unavailable for chown"
   fi
-  record_result T-15 "T-15b adm group (+neg)" "$s" "$i" "$n"
+  record_result T-14 "T-14b adm group (+neg)" "$s" "$i" "$n"
 
-  # T-15c: shadow group
+  # T-14c: shadow group
   if [ "$T15C_HAS_SHADOW" -eq 1 ]; then
     s=FAIL; i=FAIL; n=""
-    scan_has "$SCAN_ROOT" T-15 "account $U_MEM is in the shadow group" && s=PASS || n="scan missing shadow group"
+    scan_has "$SCAN_ROOT" T-14 "account $U_MEM is in the shadow group" && s=PASS || n="scan missing shadow group"
     if as_user "$U_MEM" "head -n1 /etc/shadow" >/dev/null 2>&1 && ! as_user "$U_LOW" "head -n1 /etc/shadow" >/dev/null 2>&1; then
       i=PASS
     else
       sh_mode="$(stat -c '%a %U:%G' /etc/shadow 2>/dev/null || echo '?')"
       n="${n:+$n; }/etc/shadow mode is $sh_mode (group shadow may not grant read on this distro)"
     fi
-    record_result T-15 "T-15c shadow group" "$s" "$i" "$n"
+    record_result T-14 "T-14c shadow group" "$s" "$i" "$n"
   else
-    record_result T-15 "T-15c shadow group" "SKIP" "SKIP" "shadow group does not exist"
+    record_result T-14 "T-14c shadow group" "SKIP" "SKIP" "shadow group does not exist"
   fi
 fi
 
-# --- T-16 verification -------------------------------------------------------
-if want T-16; then
-  # T-16a: writable /usr/local/sbin
+# --- T-15 verification -------------------------------------------------------
+if want T-15; then
+  # T-15a: writable /usr/local/sbin
   s=FAIL; i=FAIL; n=""
-  scan_has "$SCAN_ROOT" T-16 "/usr/local/sbin.*writable" && s=PASS || n="scan missing /usr/local/sbin"
+  scan_has "$SCAN_ROOT" T-15 "/usr/local/sbin.*writable" && s=PASS || n="scan missing /usr/local/sbin"
   as_user "$U_LOW" "printf '#!/bin/sh\nid -u > %s/t16a\n' '$MARKERS' > /usr/local/sbin/stimp_t16a && chmod 0755 /usr/local/sbin/stimp_t16a" 2>/dev/null || true
   PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin stimp_t16a >/dev/null 2>&1 || true
   verify_marker_uid "$MARKERS/t16a" 0 && i=PASS || n="${n:+$n; }t16a PATH binary did not execute as uid 0"
-  record_result T-16 "T-16a /usr/local/sbin" "$s" "$i" "$n"
+  record_result T-15 "T-15a /usr/local/sbin" "$s" "$i" "$n"
 
-  # T-16b: /etc/profile.d PATH with writable dir and '.'
+  # T-15b: /etc/profile.d PATH with writable dir and '.'
   s=FAIL; i=FAIL; n=""
-  if scan_has "$SCAN_ROOT" T-16 "t16bin" && scan_has "$SCAN_ROOT" T-16 "containing '\.'"; then s=PASS; else n="scan missing t16bin or '.' PATH"; fi
+  if scan_has "$SCAN_ROOT" T-15 "t16bin" && scan_has "$SCAN_ROOT" T-15 "containing '\.'"; then s=PASS; else n="scan missing t16bin or '.' PATH"; fi
   as_user "$U_LOW" "printf '#!/bin/sh\nid -u > %s/t16b_dir\n' '$MARKERS' > '$ROOT/t16bin/stimp_t16b_dir' && chmod 0755 '$ROOT/t16bin/stimp_t16b_dir'" 2>/dev/null || true
   as_user "$U_LOW" "printf '#!/bin/sh\nid -u > %s/t16b_dot\n' '$MARKERS' > /tmp/stimp_t16b_dot && chmod 0755 /tmp/stimp_t16b_dot" 2>/dev/null || true
   (cd /tmp && bash -l -c 'stimp_t16b_dir; stimp_t16b_dot' >/dev/null 2>&1) || true
   if verify_marker_uid "$MARKERS/t16b_dir" 0 && verify_marker_uid "$MARKERS/t16b_dot" 0; then i=PASS; else n="${n:+$n; }t16b dir/dot PATH did not execute as uid 0"; fi
-  record_result T-16 "T-16b profile PATH+dot" "$s" "$i" "$n"
+  record_result T-15 "T-15b profile PATH+dot" "$s" "$i" "$n"
 fi
 
-# --- T-17 verification (rules; writable doas.conf runs in Phase B) -----------
-if want T-17; then
+# --- T-16 verification (rules; writable doas.conf runs in Phase B) -----------
+if want T-16; then
   s=FAIL; i=SKIP; n=""
-  if scan_has "$SCAN_ROOT" T-17 "permit nopass grants user $U_SUDO .* as root" && \
-     scan_has "$SCAN_ROOT" T-17 "permit nopass grants user $U_SUDO .* as $U_VIC" && \
-     scan_lacks "$SCAN_ROOT" T-17 "cmd /usr/bin/id|cmd /bin/id" && \
-     scan_lacks "$SCAN_ROOT" T-17 "/usr/bin/vim"; then
+  if scan_has "$SCAN_ROOT" T-16 "permit nopass grants user $U_SUDO .* as root" && \
+     scan_has "$SCAN_ROOT" T-16 "permit nopass grants user $U_SUDO .* as $U_VIC" && \
+     scan_lacks "$SCAN_ROOT" T-16 "cmd /usr/bin/id|cmd /bin/id" && \
+     scan_lacks "$SCAN_ROOT" T-16 "/usr/bin/vim"; then
     s=PASS
   else n="scan mismatch on doas.conf rules/negatives"; fi
   if command -v doas >/dev/null; then
@@ -1185,60 +1185,60 @@ if want T-17; then
   else
     n="${n:+$n; }doas binary not installed"
   fi
-  record_result T-17 "T-17a doas rules (+neg)" "$s" "$i" "$n"
+  record_result T-16 "T-16a doas rules (+neg)" "$s" "$i" "$n"
 fi
 
-# --- T-18 verification -------------------------------------------------------
-if want T-18; then
-  # T-18a: world-readable private key
+# --- T-17 verification -------------------------------------------------------
+if want T-17; then
+  # T-17a: world-readable private key
   s=FAIL; i=FAIL; n=""
-  scan_has "$SCAN_ROOT" T-18 "t18/id_ed25519" && s=PASS || n="scan missing private key"
+  scan_has "$SCAN_ROOT" T-17 "t18/id_ed25519" && s=PASS || n="scan missing private key"
   if as_user "$U_LOW" "ssh-keygen -y -f '$ROOT/t18/id_ed25519'" >/dev/null 2>&1; then i=PASS; else n="${n:+$n; }low user could not validate key"; fi
-  record_result T-18 "T-18a readable privkey" "$s" "$i" "$n"
+  record_result T-17 "T-17a readable privkey" "$s" "$i" "$n"
 
-  # T-18b: writable authorized_keys
+  # T-17b: writable authorized_keys
   s=FAIL; i=FAIL; n=""
-  scan_has "$SCAN_ROOT" T-18 "authorized_keys" && s=PASS || n="scan missing writable authorized_keys"
+  scan_has "$SCAN_ROOT" T-17 "authorized_keys" && s=PASS || n="scan missing writable authorized_keys"
   if as_user "$U_LOW" "echo 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIStimpTestKey stimp' >> '$VIC_HOME/.ssh/authorized_keys'" 2>/dev/null; then
-    i=PASS; n="file write confirmed (SSH login gated by StrictModes; see T-23a)"
+    i=PASS; n="file write confirmed (SSH login gated by StrictModes; see T-20a)"
   else n="${n:+$n; }low user could not write authorized_keys"; fi
-  record_result T-18 "T-18b writable auth_keys" "$s" "$i" "$n"
+  record_result T-17 "T-17b writable auth_keys" "$s" "$i" "$n"
 
-  # T-18c: world-readable .env
+  # T-17c: world-readable .env
   s=FAIL; i=FAIL; n=""
-  scan_has "$SCAN_ROOT" T-18 "stimp_t18/\.env" && s=PASS || n="scan missing .env"
+  scan_has "$SCAN_ROOT" T-17 "stimp_t18/\.env" && s=PASS || n="scan missing .env"
   as_user "$U_LOW" "grep -q 'StImpEnvSecret77' /var/www/stimp_t18/.env" 2>/dev/null && i=PASS || n="${n:+$n; }low user could not read .env"
-  record_result T-18 "T-18c readable .env" "$s" "$i" "$n"
+  record_result T-17 "T-17c readable .env" "$s" "$i" "$n"
 
-  # T-18d: world-readable shell history
+  # T-17d: world-readable shell history
   s=FAIL; i=FAIL; n=""
-  scan_has "$SCAN_ROOT" T-18 "StImpHistSecret55" && s=PASS || n="scan missing history secret"
+  scan_has "$SCAN_ROOT" T-17 "StImpHistSecret55" && s=PASS || n="scan missing history secret"
   as_user "$U_LOW" "grep -q 'StImpHistSecret55' '$VIC_HOME/.bash_history'" 2>/dev/null && i=PASS || n="${n:+$n; }low user could not read history"
-  record_result T-18 "T-18d readable history" "$s" "$i" "$n"
+  record_result T-17 "T-17d readable history" "$s" "$i" "$n"
 
-  # T-18e: systemd Environment= secret
+  # T-17e: systemd Environment= secret
   s=FAIL; i=FAIL; n=""
-  scan_has "$SCAN_ROOT" T-18 "StImpUnitSecret88" && s=PASS || n="scan missing unit secret"
+  scan_has "$SCAN_ROOT" T-17 "StImpUnitSecret88" && s=PASS || n="scan missing unit secret"
   as_user "$U_LOW" "grep -q 'StImpUnitSecret88' /etc/systemd/system/stimp_t08a.service" 2>/dev/null && i=PASS || n="${n:+$n; }low user could not read unit secret"
-  record_result T-18 "T-18e unit Environment=" "$s" "$i" "$n"
+  record_result T-17 "T-17e unit Environment=" "$s" "$i" "$n"
 
-  # T-18f: /proc/<pid>/cmdline secret (honours hidepid)
+  # T-17f: /proc/<pid>/cmdline secret (honours hidepid)
   if [ -n "$T18F_PID" ] && kill -0 "$T18F_PID" 2>/dev/null; then
     s=FAIL; i=FAIL; n=""
     can_read_proc=0
     as_user "$U_LOW" "tr '\\0' ' ' < '$T18F_PROC_DIR/cmdline' 2>/dev/null | grep -q 'StImpProcSecret66'" && can_read_proc=1
     if [ "$can_read_proc" -eq 1 ]; then
-      scan_has "$SCAN_ROOT" T-18 "StImpProcSecret66" && s=PASS || n="scan missing visible proc cmdline secret"
+      scan_has "$SCAN_ROOT" T-17 "StImpProcSecret66" && s=PASS || n="scan missing visible proc cmdline secret"
       i=PASS
     else
-      scan_lacks "$SCAN_ROOT" T-18 "StImpProcSecret66" && s=PASS || n="scan reported hidden proc cmdline secret"
+      scan_lacks "$SCAN_ROOT" T-17 "StImpProcSecret66" && s=PASS || n="scan reported hidden proc cmdline secret"
       i=PASS; n="${n:-hidepid hides /proc/<pid>/cmdline; correctly suppressed}"
     fi
     pkill -P "$T18F_PID" 2>/dev/null || true
     kill "$T18F_PID" 2>/dev/null || true
-    record_result T-18 "T-18f proc cmdline" "$s" "$i" "$n"
+    record_result T-17 "T-17f proc cmdline" "$s" "$i" "$n"
   else
-    record_result T-18 "T-18f proc cmdline" "SKIP" "SKIP" "dummy proc exited early"
+    record_result T-17 "T-17f proc cmdline" "SKIP" "SKIP" "dummy proc exited early"
   fi
 fi
 
@@ -1356,31 +1356,31 @@ if want T-10; then
   record_result T-10 "T-10b ld.so.conf.d+dir" "$s" "$i" "$n"
 fi
 
-# --- T-15d staff group + writable /usr/local/lib -----------------------------
-if want T-15; then
+# --- T-14d staff group + writable /usr/local/lib -----------------------------
+if want T-14; then
   getent group staff >/dev/null 2>&1 || { groupadd staff 2>/dev/null && touch "$ROOT/.made_staff_group"; }
   gpasswd -a "$U_MEM" staff >/dev/null 2>&1 || true
   chown root:staff /usr/local/lib 2>/dev/null || true
   chmod 0775 /usr/local/lib
   sc="$(run_scan root phaseB_t15d)"
   s=FAIL; i=FAIL; n=""
-  scan_has "$sc" T-15 "account $U_MEM is in the staff group" && s=PASS || n="scan missing staff group"
+  scan_has "$sc" T-14 "account $U_MEM is in the staff group" && s=PASS || n="scan missing staff group"
   if as_user "$U_MEM" "touch /usr/local/lib/.stimp_staff_test && rm -f /usr/local/lib/.stimp_staff_test" 2>/dev/null && \
      ! as_user "$U_LOW" "touch /usr/local/lib/.stimp_low_test" >/dev/null 2>&1; then
     i=PASS
   else n="${n:+$n; }staff group did not grant exclusive write to /usr/local/lib"; fi
   restore_mode /usr/local/lib
   gpasswd -d "$U_MEM" staff >/dev/null 2>&1 || true
-  record_result T-15 "T-15d staff group" "$s" "$i" "$n"
+  record_result T-14 "T-14d staff group" "$s" "$i" "$n"
 fi
 
-# --- T-17b neg: writable /etc/doas.conf (CHANGE-18: opendoas rejects 0666) ---
-if want T-17; then
+# --- T-16b neg: writable /etc/doas.conf (CHANGE-18: opendoas rejects 0666) ---
+if want T-16; then
   printf 'permit nopass %s as root\n' "$U_LOW" > /etc/doas.conf
   chmod 0666 /etc/doas.conf
   sc="$(run_scan root phaseB_t17b)"
   s=FAIL; i=SKIP; n=""
-  if scan_lacks "$sc" T-17 "/etc/doas\.conf is writable" && scan_lacks "$sc" T-17 "permit nopass"; then
+  if scan_lacks "$sc" T-16 "/etc/doas\.conf is writable" && scan_lacks "$sc" T-16 "permit nopass"; then
     s=PASS
   else
     n="scan flagged untrusted 0666 doas.conf or its rules"
@@ -1393,20 +1393,20 @@ if want T-17; then
     n="${n:+$n; }doas binary not installed"
   fi
   restore_file /etc/doas.conf doas_conf
-  record_result T-17 "T-17b neg 0666 doas.conf" "$s" "$i" "$n"
+  record_result T-16 "T-16b neg 0666 doas.conf" "$s" "$i" "$n"
 fi
 
-# --- T-20 writable critical root configs -------------------------------------
-if want T-20; then
+# --- T-18 writable critical root configs -------------------------------------
+if want T-18; then
   mkdir -p "$ROOT/t20"; chmod 0755 "$ROOT/t20"
 
-  # T-20a: negative control — world-writable /etc/sudoers.d/stimp_t20 (CHANGE-18: sudo refuses 0666)
+  # T-18a: negative control — world-writable /etc/sudoers.d/stimp_t20 (CHANGE-18: sudo refuses 0666)
   chmod 0755 /etc/sudoers.d
   printf '%s ALL=(root) NOPASSWD: %s\n' "$U_LOW" "$ID_BIN" > /etc/sudoers.d/stimp_t20
   chmod 0666 /etc/sudoers.d/stimp_t20
   sc="$(run_scan root phaseB_t20a)"
   s=FAIL; i=FAIL; n=""
-  if scan_lacks "$sc" T-20 "stimp_t20" && scan_lacks "$sc" T-01 "user $U_LOW may run"; then
+  if scan_lacks "$sc" T-18 "stimp_t20" && scan_lacks "$sc" T-01 "user $U_LOW may run"; then
     s=PASS
   else
     n="scan flagged untrusted 0666 sudoers.d drop-in or its rule"
@@ -1416,16 +1416,16 @@ if want T-20; then
   if [ "$out" != "0" ]; then i=PASS; n="${n:-sudo refused 0666 drop-in; correctly suppressed}"; else n="${n:+$n; }sudo unexpectedly accepted 0666 drop-in"; fi
   rm -f /etc/sudoers.d/stimp_t20
   restore_mode /etc/sudoers.d
-  record_result T-20 "T-20a neg 0666 sudoers.d" "$s" "$i" "$n"
+  record_result T-18 "T-18a neg 0666 sudoers.d" "$s" "$i" "$n"
 
-  # T-20b: writable PAM file + pam_exec helper
+  # T-18b: writable PAM file + pam_exec helper
   printf '#!/bin/sh\nid -u > %s/t20b\n' "$MARKERS" > "$ROOT/t20/pam_helper.sh"
   chown root:root "$ROOT/t20/pam_helper.sh"; chmod 0777 "$ROOT/t20/pam_helper.sh"
   printf 'auth sufficient pam_exec.so quiet %s/t20/pam_helper.sh\n' "$ROOT" > /etc/pam.d/stimp_t20
   chmod 0666 /etc/pam.d/stimp_t20
   sc="$(run_scan root phaseB_t20b)"
   s=FAIL; i=SKIP; n=""
-  if scan_has "$sc" T-20 "/etc/pam\.d/stimp_t20" && scan_has "$sc" T-20 "pam_helper\.sh"; then s=PASS; else n="scan missing PAM file or helper"; fi
+  if scan_has "$sc" T-18 "/etc/pam\.d/stimp_t20" && scan_has "$sc" T-18 "pam_helper\.sh"; then s=PASS; else n="scan missing PAM file or helper"; fi
   as_user "$U_LOW" "printf '# rewritten\n' >> /etc/pam.d/stimp_t20 && printf '#!/bin/sh\nid -u > %s/t20b\n' '$MARKERS' > '$ROOT/t20/pam_helper.sh'" 2>/dev/null || true
   if command -v pamtester >/dev/null; then
     pamtester stimp_t20 "$U_LOW" authenticate >/dev/null 2>&1 || true
@@ -1434,16 +1434,16 @@ if want T-20; then
     i=SKIP; n="${n:+$n; }write verified; pamtester unavailable for live auth trigger"
   fi
   rm -f /etc/pam.d/stimp_t20
-  record_result T-20 "T-20b PAM + pam_exec" "$s" "$i" "$n"
+  record_result T-18 "T-18b PAM + pam_exec" "$s" "$i" "$n"
 
-  # T-20c: writable udev RUN+= helper
+  # T-18c: writable udev RUN+= helper
   printf '#!/bin/sh\n: stimp_t20c\n' > "$ROOT/t20/udev_helper.sh"
   chown root:root "$ROOT/t20/udev_helper.sh"; chmod 0777 "$ROOT/t20/udev_helper.sh"
   printf 'ACTION=="change", KERNEL=="null", RUN+="%s/t20/udev_helper.sh"\n' "$ROOT" > /etc/udev/rules.d/99-stimp-t20.rules
   chmod 0644 /etc/udev/rules.d/99-stimp-t20.rules
   sc="$(run_scan root phaseB_t20c)"
   s=FAIL; i=SKIP; n=""
-  scan_has "$sc" T-20 "udev_helper\.sh" && s=PASS || n="scan missing udev helper"
+  scan_has "$sc" T-18 "udev_helper\.sh" && s=PASS || n="scan missing udev helper"
   as_user "$U_LOW" "printf '#!/bin/sh\nid -u > %s/t20c\n' '$MARKERS' > '$ROOT/t20/udev_helper.sh'" 2>/dev/null || true
   if command -v udevadm >/dev/null && (pgrep -x systemd-udevd >/dev/null 2>&1 || pgrep -x udevd >/dev/null 2>&1); then
     rm -f "$MARKERS/t20c"
@@ -1454,77 +1454,77 @@ if want T-20; then
   else n="${n:+$n; }udev daemon/udevadm unavailable"; fi
   rm -f /etc/udev/rules.d/99-stimp-t20.rules
   command -v udevadm >/dev/null && udevadm control --reload-rules 2>/dev/null || true
-  record_result T-20 "T-20c udev RUN+ helper" "$s" "$i" "$n"
+  record_result T-18 "T-18c udev RUN+ helper" "$s" "$i" "$n"
 
-  # T-20d: writable package-manager hook (APT or DNF)
+  # T-18d: writable package-manager hook (APT or DNF)
   if [ "$DEB" -eq 1 ] && [ -d /etc/apt/apt.conf.d ]; then
     printf '// stimp_t20d\n' > /etc/apt/apt.conf.d/99stimp_t20
     chmod 0666 /etc/apt/apt.conf.d/99stimp_t20
     sc="$(run_scan root phaseB_t20d)"
     s=FAIL; i=FAIL; n=""
-    scan_has "$sc" T-20 "99stimp_t20" && s=PASS || n="scan missing apt hook"
+    scan_has "$sc" T-18 "99stimp_t20" && s=PASS || n="scan missing apt hook"
     rm -f "$MARKERS/t20d"
     as_user "$U_LOW" "printf 'APT::Update::Pre-Invoke {\"id -u > %s/t20d\";};\n' '$MARKERS' > /etc/apt/apt.conf.d/99stimp_t20" 2>/dev/null || true
     apt-get -o Dir::Etc::sourcelist=/dev/null -o Dir::Etc::sourceparts=- update >/dev/null 2>&1 || true
     verify_marker_uid "$MARKERS/t20d" 0 && i=PASS || n="${n:+$n; }APT Pre-Invoke hook did not run as uid 0"
     rm -f /etc/apt/apt.conf.d/99stimp_t20
-    record_result T-20 "T-20d APT hook" "$s" "$i" "$n"
+    record_result T-18 "T-18d APT hook" "$s" "$i" "$n"
   elif [ -d /etc/dnf/plugins ]; then
     printf '# stimp_t20d\n' > /etc/dnf/plugins/stimp_t20.conf
     chmod 0666 /etc/dnf/plugins/stimp_t20.conf
     sc="$(run_scan root phaseB_t20d)"
     s=FAIL; i=SKIP; n=""
-    scan_has "$sc" T-20 "stimp_t20\.conf" && s=PASS || n="scan missing dnf plugin conf"
+    scan_has "$sc" T-18 "stimp_t20\.conf" && s=PASS || n="scan missing dnf plugin conf"
     as_user "$U_LOW" "printf '# written\n' >> /etc/dnf/plugins/stimp_t20.conf" 2>/dev/null && n="${n:+$n; }write confirmed (offline dnf hook trigger skipped)" || { i=FAIL; n="${n:+$n; }write failed"; }
     rm -f /etc/dnf/plugins/stimp_t20.conf
-    record_result T-20 "T-20d DNF plugin conf" "$s" "$i" "$n"
+    record_result T-18 "T-18d DNF plugin conf" "$s" "$i" "$n"
   else
-    record_result T-20 "T-20d pkg-mgr hook" "SKIP" "SKIP" "neither apt.conf.d nor dnf/plugins present"
+    record_result T-18 "T-18d pkg-mgr hook" "SKIP" "SKIP" "neither apt.conf.d nor dnf/plugins present"
   fi
 
-  # T-20e: writable /etc/default/grub
+  # T-18e: writable /etc/default/grub
   if [ -f /etc/default/grub ]; then
     save_mode /etc/default/grub
     chmod 0666 /etc/default/grub
     sc="$(run_scan root phaseB_t20e)"
     s=FAIL; i=FAIL; n=""
-    scan_has "$sc" T-20 "/etc/default/grub" && s=PASS || n="scan missing /etc/default/grub"
+    scan_has "$sc" T-18 "/etc/default/grub" && s=PASS || n="scan missing /etc/default/grub"
     if as_user "$U_LOW" "echo '# STIMP_GRUB_TEST' >> /etc/default/grub" 2>/dev/null && grep -q 'STIMP_GRUB_TEST' /etc/default/grub; then
       i=PASS; n="write confirmed (reboot not triggered)"
     else n="${n:+$n; }low user could not write /etc/default/grub"; fi
     restore_file /etc/default/grub default_grub
     restore_mode /etc/default/grub
-    record_result T-20 "T-20e /etc/default/grub" "$s" "$i" "$n"
+    record_result T-18 "T-18e /etc/default/grub" "$s" "$i" "$n"
   else
-    record_result T-20 "T-20e /etc/default/grub" "SKIP" "SKIP" "/etc/default/grub absent"
+    record_result T-18 "T-18e /etc/default/grub" "SKIP" "SKIP" "/etc/default/grub absent"
   fi
 fi
 
-# --- T-21 system security configuration --------------------------------------
-if want T-21; then
-  # T-21a: fs.protected_hardlinks=0
+# --- T-19 system security configuration --------------------------------------
+if want T-19; then
+  # T-19a: fs.protected_hardlinks=0
   if [ -w /proc/sys/fs/protected_hardlinks ]; then
     echo 0 > /proc/sys/fs/protected_hardlinks
     sc="$(run_scan root phaseB_t21a)"
     s=FAIL; i=FAIL; n=""
-    scan_has "$sc" T-21 "protected_hardlinks is 0" && s=PASS || n="scan missing protected_hardlinks"
+    scan_has "$sc" T-19 "protected_hardlinks is 0" && s=PASS || n="scan missing protected_hardlinks"
     rm -f "$MARKERS/t21_hl"
     as_user "$U_LOW" "ln '$CANARY_ROOT' '$MARKERS/t21_hl'" 2>/dev/null && ok0=1 || ok0=0
     restore_val /proc/sys/fs/protected_hardlinks
     rm -f "$MARKERS/t21_hl"
     if [ "$ok0" -eq 1 ]; then i=PASS; else n="${n:+$n; }hardlink to root file failed at 0"; fi
-    record_result T-21 "T-21a protected_hardlinks" "$s" "$i" "$n"
+    record_result T-19 "T-19a protected_hardlinks" "$s" "$i" "$n"
   else
-    record_result T-21 "T-21a protected_hardlinks" "SKIP" "SKIP" "sysctl not writable"
+    record_result T-19 "T-19a protected_hardlinks" "SKIP" "SKIP" "sysctl not writable"
   fi
 
-  # T-21b: fs.protected_symlinks=0
+  # T-19b: fs.protected_symlinks=0
   if [ -w /proc/sys/fs/protected_symlinks ]; then
     mkdir -p "$ROOT/t21_sticky"; chmod 1777 "$ROOT/t21_sticky"
     echo 0 > /proc/sys/fs/protected_symlinks
     sc="$(run_scan root phaseB_t21b)"
     s=FAIL; i=FAIL; n=""
-    scan_has "$sc" T-21 "protected_symlinks is 0" && s=PASS || n="scan missing protected_symlinks"
+    scan_has "$sc" T-19 "protected_symlinks is 0" && s=PASS || n="scan missing protected_symlinks"
     as_user "$U_LOW" "ln -sf '$CANARY_ROOT' '$ROOT/t21_sticky/link'" 2>/dev/null || true
     out0="$(cat "$ROOT/t21_sticky/link" 2>/dev/null || true)"
     echo 1 > /proc/sys/fs/protected_symlinks
@@ -1533,30 +1533,30 @@ if want T-21; then
     if [ "$out0" = "$CANARY_ROOT_VAL" ] && [ "$out1" != "$CANARY_ROOT_VAL" ]; then
       i=PASS; n="0 followed, 1 blocked"
     else n="${n:+$n; }symlink follow at 0='$out0' at 1='$out1'"; fi
-    record_result T-21 "T-21b protected_symlinks" "$s" "$i" "$n"
+    record_result T-19 "T-19b protected_symlinks" "$s" "$i" "$n"
   else
-    record_result T-21 "T-21b protected_symlinks" "SKIP" "SKIP" "sysctl not writable"
+    record_result T-19 "T-19b protected_symlinks" "SKIP" "SKIP" "sysctl not writable"
   fi
 
-  # T-21c: fs.suid_dumpable=1
+  # T-19c: fs.suid_dumpable=1
   if [ -w /proc/sys/fs/suid_dumpable ]; then
     echo 1 > /proc/sys/fs/suid_dumpable
     sc="$(run_scan root phaseB_t21c)"
     s=FAIL; i=FAIL; n=""
-    scan_has "$sc" T-21 "suid_dumpable is 1" && s=PASS || n="scan missing suid_dumpable=1"
+    scan_has "$sc" T-19 "suid_dumpable is 1" && s=PASS || n="scan missing suid_dumpable=1"
     [ "$(cat /proc/sys/fs/suid_dumpable 2>/dev/null)" = "1" ] && i=PASS || n="${n:+$n; }live value not 1"
     restore_val /proc/sys/fs/suid_dumpable
-    record_result T-21 "T-21c suid_dumpable=1" "$s" "$i" "$n"
+    record_result T-19 "T-19c suid_dumpable=1" "$s" "$i" "$n"
   else
-    record_result T-21 "T-21c suid_dumpable=1" "SKIP" "SKIP" "sysctl not writable"
+    record_result T-19 "T-19c suid_dumpable=1" "SKIP" "SKIP" "sysctl not writable"
   fi
 
-  # T-21d: kernel.randomize_va_space=0 (ASLR)
+  # T-19d: kernel.randomize_va_space=0 (ASLR)
   if [ -w /proc/sys/kernel/randomize_va_space ]; then
     echo 0 > /proc/sys/kernel/randomize_va_space
     sc="$(run_scan root phaseB_t21d)"
     s=FAIL; i=FAIL; n=""
-    scan_has "$sc" T-21 "randomize_va_space is 0" && s=PASS || n="scan missing ASLR=0"
+    scan_has "$sc" T-19 "randomize_va_space is 0" && s=PASS || n="scan missing ASLR=0"
     a1="$(as_user "$U_LOW" "awk '/\[stack\]/{print \$1}' /proc/self/maps" 2>/dev/null || echo 1)"
     a2="$(as_user "$U_LOW" "awk '/\[stack\]/{print \$1}' /proc/self/maps" 2>/dev/null || echo 2)"
     echo 2 > /proc/sys/kernel/randomize_va_space
@@ -1568,12 +1568,12 @@ if want T-21; then
     elif [ "$a1" = "$a2" ]; then
       i=PASS; n="ASLR=0 fixed stack ($a1)"
     else n="${n:+$n; }stack varied even at ASLR=0 ($a1 vs $a2)"; fi
-    record_result T-21 "T-21d ASLR disabled" "$s" "$i" "$n"
+    record_result T-19 "T-19d ASLR disabled" "$s" "$i" "$n"
   else
-    record_result T-21 "T-21d ASLR disabled" "SKIP" "SKIP" "sysctl not writable"
+    record_result T-19 "T-19d ASLR disabled" "SKIP" "SKIP" "sysctl not writable"
   fi
 
-  # T-21e: UMASK 000 in /etc/login.defs
+  # T-19e: UMASK 000 in /etc/login.defs
   if [ -f /etc/login.defs ]; then
     if grep -qE '^[[:space:]]*UMASK[[:space:]]' /etc/login.defs; then
       sed -i 's/^[[:space:]]*UMASK[[:space:]].*/UMASK 000/' /etc/login.defs
@@ -1582,7 +1582,7 @@ if want T-21; then
     fi
     sc="$(run_scan root phaseB_t21e)"
     s=FAIL; i=FAIL; n=""
-    scan_has "$sc" T-21 "UMASK 000" && s=PASS || n="scan missing UMASK 000"
+    scan_has "$sc" T-19 "UMASK 000" && s=PASS || n="scan missing UMASK 000"
     rm -f "$MARKERS/t21_umask"
     su - "$U_LOW" -c "touch '$MARKERS/t21_umask'" >/dev/null 2>&1 || true
     um_mode="$(stat -c '%a' "$MARKERS/t21_umask" 2>/dev/null || echo 000)"
@@ -1593,37 +1593,37 @@ if want T-21; then
       n="${n:+$n; }created file mode $um_mode (likely overridden by /etc/profile or pam_umask)"
     fi
     restore_file /etc/login.defs login_defs
-    record_result T-21 "T-21e login.defs UMASK 000" "$s" "$i" "$n"
+    record_result T-19 "T-19e login.defs UMASK 000" "$s" "$i" "$n"
   else
-    record_result T-21 "T-21e login.defs UMASK 000" "SKIP" "SKIP" "/etc/login.defs absent"
+    record_result T-19 "T-19e login.defs UMASK 000" "SKIP" "SKIP" "/etc/login.defs absent"
   fi
 
-  # T-21f: MAC (SELinux permissive if currently enforcing; else verify agreement)
+  # T-19f: MAC (SELinux permissive if currently enforcing; else verify agreement)
   if command -v getenforce >/dev/null && [ "$(getenforce 2>/dev/null)" = "Enforcing" ]; then
     setenforce 0 2>/dev/null || true
     sc="$(run_scan root phaseB_t21f)"
     s=FAIL; i=FAIL; n=""
-    scan_has "$sc" T-21 "SELinux.*permissive|neither" && s=PASS || n="scan missing SELinux permissive"
+    scan_has "$sc" T-19 "SELinux.*permissive|neither" && s=PASS || n="scan missing SELinux permissive"
     [ "$(getenforce 2>/dev/null)" = "Permissive" ] && i=PASS || n="${n:+$n; }getenforce not Permissive"
     setenforce 1 2>/dev/null || true
-    record_result T-21 "T-21f SELinux permissive" "$s" "$i" "$n"
+    record_result T-19 "T-19f SELinux permissive" "$s" "$i" "$n"
   else
     sc="$(run_scan root phaseB_t21f)"
     if [ -r /sys/fs/selinux/enforce ] && [ "$(cat /sys/fs/selinux/enforce)" = "0" ]; then
-      scan_has "$sc" T-21 "permissive" && record_result T-21 "T-21f MAC state" PASS PASS "SELinux permissive matches scan" || record_result T-21 "T-21f MAC state" FAIL PASS "SELinux permissive missed by scan"
+      scan_has "$sc" T-19 "permissive" && record_result T-19 "T-19f MAC state" PASS PASS "SELinux permissive matches scan" || record_result T-19 "T-19f MAC state" FAIL PASS "SELinux permissive missed by scan"
     else
-      record_result T-21 "T-21f MAC state" "SKIP" "SKIP" "SELinux not enforcing (AppArmor not stopped)"
+      record_result T-19 "T-19f MAC state" "SKIP" "SKIP" "SELinux not enforcing (AppArmor not stopped)"
     fi
   fi
 fi
 
-# --- T-23 SSH daemon configuration -------------------------------------------
-if want T-23; then
+# --- T-20 SSH daemon configuration -------------------------------------------
+if want T-20; then
   if [ -f /etc/ssh/sshd_config ] && command -v sshd >/dev/null; then
     has_inc=0
     grep -Eq '^[[:space:]]*Include[[:space:]].*sshd_config\.d' /etc/ssh/sshd_config && has_inc=1
 
-    # T-23a: StrictModes no (never restarts live sshd)
+    # T-20a: StrictModes no (never restarts live sshd)
     if [ "$has_inc" -eq 1 ]; then
       mkdir -p /etc/ssh/sshd_config.d
       printf 'StrictModes no\n' > /etc/ssh/sshd_config.d/00-stimp-t23.conf
@@ -1633,15 +1633,15 @@ if want T-23; then
     fi
     sc="$(run_scan root phaseB_t23a)"
     s=FAIL; i=FAIL; n=""
-    scan_has "$sc" T-23 "StrictModes no" && s=PASS || n="scan missing StrictModes no"
+    scan_has "$sc" T-20 "StrictModes no" && s=PASS || n="scan missing StrictModes no"
     if sshd -T 2>/dev/null | grep -qi '^strictmodes no$'; then
       i=PASS; n="sshd -T confirmed StrictModes no"
     else n="${n:+$n; }sshd -T did not show StrictModes no"; fi
     rm -f /etc/ssh/sshd_config.d/00-stimp-t23.conf
     restore_file /etc/ssh/sshd_config sshd_config
-    record_result T-23 "T-23a StrictModes no" "$s" "$i" "$n"
+    record_result T-20 "T-20a StrictModes no" "$s" "$i" "$n"
 
-    # T-23b: writable sshd config / drop-in (verify via sshd -t and sshd -T)
+    # T-20b: writable sshd config / drop-in (verify via sshd -t and sshd -T)
     printf '#!/bin/sh\necho\n' > "$ROOT/t23_authcmd.sh"
     chown root:root "$ROOT/t23_authcmd.sh"; chmod 0755 "$ROOT/t23_authcmd.sh"
     if [ "$has_inc" -eq 1 ]; then
@@ -1654,7 +1654,7 @@ if want T-23; then
     fi
     sc="$(run_scan root phaseB_t23b)"
     s=FAIL; i=FAIL; n=""
-    scan_has "$sc" T-23 "${tgt}.*writable" && s=PASS || n="scan missing writable $tgt"
+    scan_has "$sc" T-20 "${tgt}.*writable" && s=PASS || n="scan missing writable $tgt"
     as_user "$U_LOW" "printf '\nAuthorizedKeysCommand %s/t23_authcmd.sh\nAuthorizedKeysCommandUser root\n' '$ROOT' >> '$tgt'" 2>/dev/null || true
     if sshd -t 2>/dev/null && sshd -T 2>/dev/null | grep -qi "authorizedkeyscommand $ROOT/t23_authcmd.sh"; then
       i=PASS; n="sshd -t valid & -T shows injected AuthorizedKeysCommand"
@@ -1663,9 +1663,9 @@ if want T-23; then
     restore_file /etc/ssh/sshd_config sshd_config
     restore_mode /etc/ssh/sshd_config
     [ -d /etc/ssh/sshd_config.d ] && restore_mode /etc/ssh/sshd_config.d
-    record_result T-23 "T-23b writable sshd cfg" "$s" "$i" "$n"
+    record_result T-20 "T-20b writable sshd cfg" "$s" "$i" "$n"
   else
-    record_result T-23 "T-23a/b sshd_config" "SKIP" "SKIP" "sshd or /etc/ssh/sshd_config absent"
+    record_result T-20 "T-20a/b sshd_config" "SKIP" "SKIP" "sshd or /etc/ssh/sshd_config absent"
   fi
 fi
 

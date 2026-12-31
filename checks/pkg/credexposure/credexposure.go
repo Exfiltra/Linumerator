@@ -1,4 +1,4 @@
-// Package credexposure implements check T-18: exposed credentials in shell/REPL
+// Package credexposure implements check T-17: exposed credentials in shell/REPL
 // histories, SSH keys and authorized_keys, credential stores (/etc/fstab,
 // .netrc, .pgpass, .my.cnf, .git-credentials, cloud/container configs),
 // world-readable service/app configs (systemd Environment=, .env, tfstate),
@@ -8,7 +8,7 @@
 // hosts.equiv, CIFS passwords in the mount table, a readable audit log under
 // pam_tty_audit, and other users' readable mail.
 //
-// Documentation: docs/T-18-exposed-credentials.md
+// Documentation: docs/T-17-exposed-credentials.md
 //
 // Design rules:
 //
@@ -56,6 +56,7 @@ func scan(t probe.Target) (bool, string) {
 	findings = append(findings, scanSSH(t, homes)...)
 	findings = append(findings, scanStores(t, homes)...)
 	findings = append(findings, scanAppConfigs(t)...)
+	findings = append(findings, scanServiceConfigs(t)...)
 	findings = append(findings, scanProcCmdlines(t)...)
 	findings = append(findings, scanHighValue(t, homes)...)
 
@@ -185,6 +186,7 @@ func isPlaceholder(raw string) bool {
 	switch low {
 	case "true", "false", "yes", "no", "none", "null", "nil", "empty",
 		"changeme", "change_me", "password", "passwd", "secret", "token",
+		"password_here", "secret_here", "yourpassword", "mypassword",
 		"example", "placeholder", "redacted", "todo", "fixme", "default":
 		return true
 	}
@@ -192,6 +194,12 @@ func isPlaceholder(raw string) bool {
 		if strings.HasPrefix(low, prefix) {
 			return true
 		}
+	}
+	// "..._here" template markers (password_here, db_password_here) and runtime env
+	// lookups (getenv(...), env(...), os.environ[...]) are not real values.
+	if strings.HasSuffix(low, "_here") || strings.Contains(low, "getenv") ||
+		strings.Contains(low, "os.environ") || strings.HasPrefix(low, "env(") {
+		return true
 	}
 	return false
 }

@@ -1,4 +1,4 @@
-// Package sshdconfig implements check T-23: OpenSSH daemon security
+// Package sshdconfig implements check T-20: OpenSSH daemon security
 // posture and writable sshd configuration files.
 //
 // It separates two distinct failure classes:
@@ -17,11 +17,11 @@
 // PermitUserEnvironment, X11Forwarding, AllowAgentForwarding) is deliberately
 // not reported: none of it gives a local user a path to root.
 //
-// PermitEmptyPasswords is intentionally omitted here because T-18
-// (checks/pkg/credexposure) already audits it; keeping it in T-18 avoids
+// PermitEmptyPasswords is intentionally omitted here because T-17
+// (checks/pkg/credexposure) already audits it; keeping it in T-17 avoids
 // double-reporting the same line.
 //
-// Documentation: docs/T-23-sshd-configuration.md
+// Documentation: docs/T-20-sshd-configuration.md
 package sshdconfig
 
 import (
@@ -60,7 +60,8 @@ func scan(t probe.Target) (bool, string) {
 	// regardless of sshd_config's own mode bits.
 	if dperm, err := t.Stat(sshdDir); err == nil && dperm.IsDir {
 		if f, w := t.Writable(dperm, "replace /etc/ssh/sshd_config or plant included configs so sshd executes attacker-controlled commands as root"); w {
-			f.Command = "chmod 755 /etc/ssh && chown root:root /etc/ssh   # defender fix (attack: replace /etc/ssh/sshd_config with AuthorizedKeysCommand pointing to a root payload)"
+			f.Command = "chmod 755 /etc/ssh && chown root:root /etc/ssh"
+			f.Exploit = "t=$(mktemp); cp /etc/ssh/sshd_config \"$t\" 2>/dev/null || { [ -d /etc/ssh/sshd_config.d ] && echo 'Include /etc/ssh/sshd_config.d/*.conf' > \"$t\" || true; }; printf '\\nAuthorizedKeysCommand /tmp/pwn\\nAuthorizedKeysCommandUser root\\n' >> \"$t\"; chmod 644 \"$t\"; mv -f \"$t\" /etc/ssh/sshd_config   # /etc/ssh is writable; sshd runs /tmp/pwn as root on next login"
 			findings = append(findings, f)
 			writableDirs[sshdDir] = true
 		}
@@ -89,7 +90,8 @@ func scan(t probe.Target) (bool, string) {
 	// when a low-privilege user cannot open a 0600 root:root file).
 	if cfgPerm.Mode.IsRegular() {
 		if f, w := t.Writable(cfgPerm, "inject AuthorizedKeysCommand or ForceCommand into sshd_config to execute commands as root"); w {
-			f.Command = "chmod 600 /etc/ssh/sshd_config && chown root:root /etc/ssh/sshd_config   # defender fix (attack: printf '\\nAuthorizedKeysCommand /tmp/pwn\\nAuthorizedKeysCommandUser root\\n' >> /etc/ssh/sshd_config)"
+			f.Command = "chmod 600 /etc/ssh/sshd_config && chown root:root /etc/ssh/sshd_config"
+			f.Exploit = "printf '\\nAuthorizedKeysCommand /tmp/pwn\\nAuthorizedKeysCommandUser root\\n' >> /etc/ssh/sshd_config   # sshd runs /tmp/pwn as root on each login"
 			findings = append(findings, f)
 		} else if !writableDirs[path.Dir(sshdConfigPath)] {
 			if f, r := t.ReplaceableFor(sshdConfigPath, "root", "replace sshd_config in its writable parent directory to configure AuthorizedKeysCommand and gain root"); r {
@@ -126,7 +128,8 @@ func scan(t probe.Target) (bool, string) {
 		checkedDirs[incDir] = true
 		effect := fmt.Sprintf("plant or replace an included config in %s setting AuthorizedKeysCommand or PermitRootLogin to execute commands as root", incDir)
 		if f, w := t.CanCreateIn(incDir, "root", effect); w {
-			f.Command = fmt.Sprintf("chmod 755 %s && chown root:root %s   # defender fix (attack: write AuthorizedKeysCommand into %s/00-pwn.conf)", incDir, incDir, incDir)
+			f.Command = fmt.Sprintf("chmod 755 %s && chown root:root %s", incDir, incDir)
+			f.Exploit = fmt.Sprintf("printf 'AuthorizedKeysCommand /tmp/pwn\\nAuthorizedKeysCommandUser root\\n' > %s/00-pwn.conf   # sshd runs /tmp/pwn as root on the next login", incDir)
 			findings = append(findings, f)
 			writableDirs[incDir] = true
 		}
@@ -141,7 +144,8 @@ func scan(t probe.Target) (bool, string) {
 			continue
 		}
 		if f, w := t.Writable(perm, "modify included sshd drop-in config to set AuthorizedKeysCommand or ForceCommand and execute commands as root"); w {
-			f.Command = fmt.Sprintf("chmod 600 %s && chown root:root %s   # defender fix (attack: prepend AuthorizedKeysCommand to %s)", incFile, incFile, incFile)
+			f.Command = fmt.Sprintf("chmod 600 %s && chown root:root %s", incFile, incFile)
+			f.Exploit = fmt.Sprintf("printf '\\nAuthorizedKeysCommand /tmp/pwn\\nAuthorizedKeysCommandUser root\\n' >> %s   # sshd runs /tmp/pwn as root on the next login", incFile)
 			findings = append(findings, f)
 		} else if !writableDirs[path.Dir(incFile)] {
 			if f, r := t.ReplaceableFor(incFile, "root", "replace included sshd drop-in config in its writable parent directory to execute commands as root"); r {
@@ -188,7 +192,8 @@ func checkDropInFilesUnverified(t probe.Target, findings *[]probe.Finding, writa
 			continue
 		}
 		f.Evidence += " (Include of " + sshdConfigDropInDir + "/*.conf not confirmed: " + sshdConfigPath + " is not readable)"
-		f.Command = fmt.Sprintf("chmod 600 %s && chown root:root %s   # defender fix (attack: prepend AuthorizedKeysCommand to %s)", file, file, file)
+		f.Command = fmt.Sprintf("chmod 600 %s && chown root:root %s", file, file)
+		f.Exploit = fmt.Sprintf("printf '\\nAuthorizedKeysCommand /tmp/pwn\\nAuthorizedKeysCommandUser root\\n' >> %s   # sshd runs /tmp/pwn as root on the next login", file)
 		*findings = append(*findings, f)
 	}
 }
@@ -465,6 +470,7 @@ func evaluateDirectives(directives []configDirective) []probe.Finding {
 					Evidence: "sets 'StrictModes no'",
 					Effect:   "disable sshd ownership and permission checks on ~/.ssh and authorized_keys, accepting keys stored in group- or world-writable directories",
 					Command:  sedDirectiveFix(d.path, "StrictModes", "yes"),
+					Confirm:  fmt.Sprintf("grep -nEi '^[[:space:]]*StrictModes' %s", probe.ShellQuote(d.path)),
 					Sev:      probe.SevMedium,
 				})
 			}
@@ -479,7 +485,8 @@ func evaluateDirectives(directives []configDirective) []probe.Finding {
 				Path:     d.path,
 				Evidence: fmt.Sprintf("sets 'StrictModes no' inside 'Match %s'", d.matchCond),
 				Effect:   fmt.Sprintf("disable ~/.ssh and authorized_keys permission checks for connections matching 'Match %s'", d.matchCond),
-				Command:  fmt.Sprintf("edit %s (line %d) to set 'StrictModes yes' inside 'Match %s' && sshd -t && systemctl reload sshd   # defender fix", d.path, d.line, d.matchCond),
+				Command:  fmt.Sprintf("edit %s (line %d) to set 'StrictModes yes' inside 'Match %s' && sshd -t && { systemctl reload sshd 2>/dev/null || systemctl reload ssh; }   # defender fix", d.path, d.line, d.matchCond),
+				Confirm:  fmt.Sprintf("grep -nEi '^[[:space:]]*StrictModes' %s", probe.ShellQuote(d.path)),
 				Sev:      probe.SevMedium,
 			})
 		}
@@ -488,5 +495,5 @@ func evaluateDirectives(directives []configDirective) []probe.Finding {
 }
 
 func sedDirectiveFix(filePath, directive, targetVal string) string {
-	return fmt.Sprintf("sed -i 's/^[[:space:]]*%s[[:space:]=].*/%s %s/I' %s && sshd -t && systemctl reload sshd   # defender fix", directive, directive, targetVal, filePath)
+	return fmt.Sprintf("sed -i 's/^[[:space:]]*%s[[:space:]=].*/%s %s/I' %s && sshd -t && { systemctl reload sshd 2>/dev/null || systemctl reload ssh; }   # defender fix", directive, directive, targetVal, filePath)
 }

@@ -123,7 +123,7 @@ func TestUnreadableIncludedDropInReturnsUnavailable(t *testing.T) {
 }
 
 func TestSecureSSHDConfigIsClean(t *testing.T) {
-	// Include PermitEmptyPasswords yes here to verify T-23 leaves it to T-18
+	// Include PermitEmptyPasswords yes here to verify T-20 leaves it to T-17
 	// without double-reporting.
 	cfg := strings.Join([]string{
 		"# Secure OpenSSH server config",
@@ -420,5 +420,22 @@ func TestUnreadableSSHDConfigWithSafeDropInsStaysUnavailable(t *testing.T) {
 	}
 	if _, ok := probe.IsUnavailable(reason); !ok {
 		t.Fatalf("unreadable sshd_config with no writable path must stay error, not false: %q", reason)
+	}
+}
+
+func TestStrictModesConfirmAndWritableEtcSshExploit(t *testing.T) {
+	env := probetest.New(t).
+		Mkdir("/etc/ssh", 0o777).
+		Write("/etc/ssh/sshd_config", 0o600, "StrictModes no\n")
+	hit, reason := scan(env.Target())
+	plain := probe.StripANSI(reason)
+	if !hit {
+		t.Fatalf("expected findings, got clean")
+	}
+	if !strings.Contains(plain, "2>/dev/null || {") {
+		t.Errorf("writable /etc/ssh exploit must guard cp against 0600 sshd_config:\n%s", plain)
+	}
+	if !strings.Contains(plain, "grep -nEi '^[[:space:]]*StrictModes' '/etc/ssh/sshd_config'") {
+		t.Errorf("StrictModes finding must use grep confirm rather than namei -l:\n%s", plain)
 	}
 }

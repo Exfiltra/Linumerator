@@ -1,4 +1,4 @@
-// Package doasconf implements check T-17: a permissive or writable doas
+// Package doasconf implements check T-16: a permissive or writable doas
 // configuration.
 //
 // doas (OpenBSD's sudo, packaged as opendoas on Linux) grants a user or group the
@@ -153,7 +153,7 @@ func parseRules(content string) []rule {
 
 // ruleFinding turns one permit rule into a finding, or ok=false when the grantee is
 // already privileged, or when the rule is restricted to a specific command that is
-// not actually an escalation (T-17 FP: "permit alice as root cmd /usr/bin/id" lets
+// not actually an escalation (T-16 FP: "permit alice as root cmd /usr/bin/id" lets
 // alice run a harmless command, and a command pinned to fixed arguments cannot reach
 // a break-out). Restricted commands are analysed with T-01's full command analysis.
 func ruleFinding(t probe.Target, path string, r rule, admins map[string]bool, adminGroup map[string]bool) (probe.Finding, bool) {
@@ -203,10 +203,13 @@ func ruleFinding(t probe.Target, path string, r rule, admins map[string]bool, ad
 	}
 
 	f := probe.Finding{
-		Path:   path,
-		Actor:  actor,
-		Gains:  r.target,
-		Effect: outcome + " as " + r.target + keepenvNote,
+		Path:  path,
+		Actor: actor,
+		Gains: r.target,
+		// The precondition is the permit rule, not the mode of doas.conf, so show
+		// the rule rather than the default `namei -l`.
+		Confirm: "cat " + probe.ShellQuote(path) + "   # the permit rule granting this",
+		Effect:  outcome + " as " + r.target + keepenvNote,
 	}
 
 	if r.nopass {
@@ -219,8 +222,9 @@ func ruleFinding(t probe.Target, path string, r rule, admins map[string]bool, ad
 	// use the plain abuse command (not a confirmed capability).
 	f.Evidence = "permit grants " + identDesc + " " + grantDesc(r) + " as " + r.target + " (a password is required)"
 	f.Effect = outcome + " as " + r.target + " (doas; the account's own password is required)" + keepenvNote
+	f.Command = "remove or tighten the permit rule in " + path + " (pin it to a specific non-escalating command, or drop it)"
 	if len(caps) > 0 {
-		f.Command = caps[0].Command
+		f.Exploit = caps[0].Command
 	}
 	f.Sev = probe.SevMedium
 	return f, true

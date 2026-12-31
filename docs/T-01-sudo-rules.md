@@ -14,10 +14,9 @@ to another ordinary user named in the run-as list.
   `/etc/sudoers.d` is fine.
 - If `/etc/sudoers` itself cannot be read (the normal case for an unprivileged user,
   since it is `0440 root:root`), the check runs `sudo -n -l`, **even when some
-  `/etc/sudoers.d` files are readable**. A readable drop-in is only part of the policy.
-  Before this change (VM-verified on Ubuntu 16.04, 2026-12-21), a world-readable
-  `Defaults` drop-in stopped the fallback, and the user's own `NOPASSWD: /usr/bin/find`
-  rule in an unreadable drop-in was missed. `sudo -n -l` lists the *current user's*
+  `/etc/sudoers.d` files are readable**. A readable drop-in is only part of the policy:
+  a readable `Defaults` drop-in must not stop the fallback, or a user's own
+  `NOPASSWD: /usr/bin/find` rule in an unreadable drop-in would be missed. `sudo -n -l` lists the *current user's*
   rules from every file, with groups and aliases already expanded. sudo prints them only
   when at least one of the user's rules is `NOPASSWD`; findings from this route use
   `sudo -l` as their path.
@@ -33,6 +32,24 @@ to another ordinary user named in the run-as list.
 **Parsing** (file mode):
 
 - Comment lines (`#...`) and blank lines are dropped. Backslash continuations are joined.
+  A line that starts with a `#uid` user token (`#1004 ALL=(root) NOPASSWD: /x`, matched
+  by `^#[0-9]+[\s,]`) is a user specification, not a comment: sudo parses it that way
+  (visudo -c accepts it, `sudo -l` lists it; VM-verified on Ubuntu 16.04 / sudo 1.8.16).
+  `#uid` tokens in user and run-as lists are resolved to the account name through
+  `/etc/passwd` (`resolveUIDTokens`); an unknown uid stays `#uid` and is still reported.
+- Include directives are followed in place (`includes.go`): `#include FILE`,
+  `@include FILE`, `#includedir DIR` and `@includedir DIR`, in the main file and in
+  drop-ins, recursively (depth cap 8, plus a seen-set so loops terminate). A relative
+  path resolves against the including file's directory (sudo >= 1.9.1); a quoted path
+  and `%h` (short host name) are handled. In an includedir, names with a `.` or a
+  trailing `~` are skipped and files are read in lexical order. Files sudo would refuse
+  (`sudoersHonoured`: bad owner or mode) are skipped. A file already read through the
+  main file's `#includedir /etc/sudoers.d` is not read again by the drop-in pass.
+  VM-verified on CentOS Stream 10 (sudo 1.9.17p2) with `@include` of an absolute file
+  outside `/etc/sudoers.d`, a relative `@include ../x/y`, and an `@includedir` holding a
+  dotted file that sudo (and T-01) ignore.
+- Each command records its own `NOPASSWD` state (`Cmnd.NoPasswd`): tags carry forward
+  across the comma list until a `PASSWD:` tag resets them.
 - `User_Alias`, `Runas_Alias`, `Host_Alias` and `Cmnd_Alias` are expanded, including
   nested aliases, with a guard against cycles.
 - Each user specification `USERS HOST=(RUNAS) TAGS: CMNDS` becomes one `Rule`:
@@ -52,10 +69,30 @@ to another ordinary user named in the run-as list.
 - **Defaults**:
   - An unscoped `Defaults` line counts for everyone.
   - `Defaults:user` / `Defaults:%group` / `Defaults:ALL` count for the user running
-    sudo, layered on top of the global Defaults (`NoExecScopes`).
+    sudo, layered on top of the global Defaults (`NoExecScopes`, `SecurePathScopes`).
   - `Defaults!cmd` counts for that command spec (`NoExecCmds`).
   - `noexec` or `intercept` (last occurrence wins, `!flag` turns it off) gives
     `GlobalNoExec`, a per-user noexec, or a per-command noexec.
+  - `secure_path=` / `!secure_path` are evaluated in order (`securePathIn`), so a
+    later scoped `Defaults:user !secure_path` overrides a global
+    `Defaults secure_path=...`. The in-effect value also folds in the installed
+    sudo's compiled-in `--with-secure-path` build (`securePathFrom` over the
+    `sudo -V` baseline), so a build-time secure_path counts even with no
+    `Defaults secure_path` line.
+  - `env_reset` / `env_keep` / `env_delete` / `env_check` decide whether the
+    caller's exported `PATH` survives into the command (`pathenv.go`,
+    `PathKept` / `PathKeptScopes`). The sudoers `Defaults` are replayed on top of
+    the installed sudo's baseline — read from `sudo -V` as root, else upstream's
+    defaults (env_reset on, `PATH` in `env_keep`, no compiled secure_path). Under
+    `env_reset`, `PATH` is kept only while `env_keep` still matches it; `=` replaces
+    the list and so drops `PATH` (RHEL/CentOS stock `env_keep = "COLORS ..."`),
+    `+=`/`-=`/`!env_keep` adjust it. Under `!env_reset`, `PATH` is kept unless
+    `env_delete`/`env_check` matches it.
+  - `setenv` (a `Defaults setenv`, `SETENV:` tag, or `NOSETENV:` override;
+    `SetenvKept`) lets the caller pass `PATH` on the sudo command line, which
+    bypasses both `env_keep` and `secure_path`.
+  - `exempt_group=` (`ExemptGroup`) exempts its members from `secure_path`, so a
+    member keeps their own `PATH`.
   - `Defaults@host` and `Defaults>runas` are ignored.
 - **Host filter** (`hostApplies`): a rule is dropped only when every host token is a
   concrete name, IP or CIDR that does not match this host.
@@ -126,18 +163,120 @@ and each user token:
      ones (`file-read`, `file-write`, `library-load`, `upload`, `download`) stay.
    - If nothing is left: when the program is an absolute path to a regular file that
      someone **other than the victim** can write (`Target.WritableFor`, which accounts
-     for mounts and group membership), it gives a `shell` capability that overwrites
-     the binary. This also applies under noexec.
+     for mounts and group membership), **and** the rule's invoker overlaps that writer
+     audience (`invokerCanAccess`; skipped when the invoker is `ALL`, empty, or
+     `the current user`), it gives a `shell` capability that overwrites the binary.
+     `invokerCanAccess` decides from the path's own ownership and mode for each
+     candidate account that can traverse to it: the invoker **owns** it (an owner can
+     always chmod and rewrite), the world bits allow write, or the invoker is a member
+     of the owning group and the group bits allow write (for a directory, write and
+     search). It does **not** rely only on the single audience `WritersReach` names,
+     because that audience names the group (or world) instead of the owner when both
+     can write: an invoker-owned `0775 owner:othergroup` target was missed that way
+     (VM-confirmed 2026-12-31). The rendered audience is still consulted for POSIX ACL
+     grants (named users/groups), and under an ACL the owning-group test is left to it,
+     since the group bits are then the mask. Kept as possible (not provable from local
+     files): a `+netgroup`, `%:group`, unknown `%group`/`%#gid` or unknown `#uid`
+     invoker, a group-writable path whose group is not in `/etc/group`, and a target
+     writable through a POSIX **ACL group** the local files cannot resolve (an LDAP/SSSD
+     gid, rendered `gid N`) - the invoker may hold it as a supplementary group
+     (VM-verified 2026-12-31). This also applies under noexec.
+   - **Missing target with a writable ancestor** (`missingTargetCap`, the Nibbles
+     case): when the absolute program **does not exist**, the nearest existing
+     ancestor directory is found (via `t.Stat`, walking up), and if someone other
+     than the victim can create entries there (`t.CanCreateIn`) **and** the rule's
+     invoker overlaps that creator audience (`invokerCanAccess`), it gives a `shell`
+     capability — the actor creates the file and any missing parents, then sudo runs
+     it. Not reported when the nearest existing ancestor is not creatable by the
+     invoker (e.g. a root-owned `/usr/local/bin`, or another user's `0700` home).
+   - **Relative command when the invoker controls PATH** (`relativeCommandCaps`, the
+     Previse case): only reached when `NOEXEC`/`INTERCEPT` is **not** in effect for
+     the command (`!noExec`). When the program is a readable shell script (a `/bin/sh`
+     or `/bin/bash` shebang) that invokes a command by a bare (relative) name, it is
+     hijackable only when `pathRoute` (`pathenv.go`) says the caller controls the
+     PATH sudo runs with, by one of two routes:
+       - **`kept`**: no `secure_path` applies **and** the exported `PATH` survives
+         sudo's environment handling (`PathKept`). The actor prepends a writable
+         directory to `PATH` and the script runs their binary as the victim —
+         `PATH=/tmp/val:$PATH sudo <script>`.
+       - **`setenv`**: a `SETENV:` tag or `Defaults setenv` lets the caller pass
+         `PATH` on the sudo command line, skipping both `env_keep` and `secure_path`
+         — `sudo PATH=/tmp/val:$PATH <script>`.
+
+     VM-verified on both sudo versions, including a ground-truth hijack attempt:
+     with `secure_path` set, sudo overrides the caller's PATH (even `env_keep += PATH`
+     does not re-enable it); and with `secure_path` absent, PATH is hijackable only
+     where the baseline keeps it — Ubuntu 16.04 (sudo 1.8.16, `PATH` in the compiled
+     `env_keep`) **is** exploitable, while CentOS Stream 10 (sudo 1.9.17p2, stock
+     `Defaults env_keep = "COLORS ..."` replaces the list and drops `PATH`) is **not**,
+     so the relative call there is correctly not reported. `firstRelativeCommand`
+     strips heredoc bodies (leaving
+     `<<<`), skips shell redirections and their targets, skips `for`/`select`/`case`
+     headers and `case` pattern labels (including multiline `pat)` and `pat1|pat2)`),
+     skips function definition headers (`name()`), builtins, keywords, script-defined
+     functions, assignments and absolute paths, while still extracting and scanning
+     `$(...)` and `` `...` `` command-substitution bodies. (Unsafe sinks —
+     `os.system`, `eval`, `pickle`, `YAML.load` — are **not** implemented: confirming
+     attacker-controlled input needs data-flow analysis that would be
+     false-positive-prone.)
+
+**Git-hook escalation** (`gitHookFindings`, the Bitlab case). A separate pass
+reports a sudo rule that permits `git` with a pinned hook-triggering subcommand
+(`pull`/`merge`/`rebase`/`checkout`/`switch`/`clone`/`commit`/`cherry-pick`/
+`revert`/`am`, mapped to the hook each runs; `fetch` runs no hook and is excluded).
+Option parsing (`parseGitSpec`) consumes separate value arguments after `-C`, `-c`,
+`--git-dir`, `--work-tree`, `--namespace`, `--super-prefix` and `--exec-path` (as
+well as `=`/attached forms). A bare `git` and a wildcarded `git *` are left to the
+GTFOBins branch above; only the pinned-subcommand case, which that branch does not
+reach, is added here. It honours the same `deniedLater`, `effectiveNoExec` (a hook
+is an exec, so `NOEXEC` blocks it) and actor suppression as the main pass.
+
+When `-C <dir>` or `--git-dir` pins an absolute repository path on disk, the check
+resolves its `.git` directory (or bare repo directory) and inspects `.git/config`,
+`.git/hooks`, and executable non-`.sample` hooks for invoker writability:
+
+- **Pinned repo, `.git` owned by `root` or `victim`, and writable by invoker** →
+  **confirmed** (even on git ≥ 2.35.2, because `safe.directory` allows
+  root/victim-owned repos), referencing `<gitdir>/hooks/<hook>` (or `.git/config`)
+  and `sudo [runas] <spec>`.
+- **Pinned repo, `.git` owned by another user, and writable by invoker** → version-
+  and `safe.directory`-gated (confirmed on < 2.35.2 or `safe.directory = *`, LOW
+  unconfirmed otherwise).
+- **Pinned repo exists and is not writable by invoker** → **no finding** (no
+  unapplicable `mktemp -d` suggestion is emitted).
+
+When no repository path is pinned, the verdict is **version-derived** from
+`git --version` (VM-verified on git 2.7.4 and 2.52.0):
+
+- **git < 2.35.2**: no `safe.directory` ownership check, so the attacker crafts a
+  repository they own with a malicious hook and `sudo git <sub>` runs it →
+  **confirmed** (CRITICAL root / HIGH other).
+- **git ≥ 2.35.2 with `safe.directory = *`** (double- or single-quoted) in
+  `/etc/gitconfig` or root's global config → **confirmed** (the ownership check is
+  bypassed).
+- **git ≥ 2.35.2 without a covering `safe.directory`** → **LOW unconfirmed**: the
+  "dubious ownership" check refuses an attacker-owned repo, so the path remains only
+  against a root-owned repo with an actor-writable `.git/hooks`/`.git/config`, or if
+  `safe.directory` is broadened.
+- **git version undetermined** → **LOW unconfirmed** (the `error != false` rule).
 5. **Actors** (`actors`). The set of admin users is built first with `t.AdminUsers()`:
    every account in `sudo`, `wheel`, `admin` or `root`, by explicit membership or
-   primary GID. These accounts already hold root, so a grant to them is not an
-   escalation.
+   primary GID. An admin user is left out only when the grant gives them nothing new:
+   - they already hold a `NOPASSWD` grant of `ALL` commands as root
+     (`hasAllAsRoot(..., true)`, through their name, `#uid`, a `%group`, or `ALL`, not
+     cancelled by a later `!ALL`), or
+   - this grant needs a password and they already hold a password-required `ALL` grant
+     as root (assumed when only drop-ins were readable, `Partial`).
+   So a `NOPASSWD` break-out or writable-target grant to a `sudo`/`wheel` member whose
+   own `ALL` grant needs a password **is** reported: it is a passwordless root path
+   (VM-confirmed 2026-12-31 on Ubuntu 16.04: `sudo -n id` asked for a password while
+   `sudo -n find /etc/hostname -exec id -u \;` printed 0).
    - `ALL` becomes "any user with sudo access".
-   - `%group` (not an admin group) becomes "group G (members)", listing only the
-     non-root members who are **not** admin users. If the group has no members at all
-     it becomes "members of group G (no members currently)" (a latent grant). If every
-     member is an admin user, the rule produces no actor.
-   - A plain user becomes "user U", unless U is an admin user.
+   - `%group` (including `%sudo`/`%wheel`) becomes "group G (members)", listing only the
+     non-root, non-victim members who gain something by the rule above. A non-admin
+     group with no members at all becomes "members of group G (no members currently)"
+     (a latent grant). If no member gains anything, the rule produces no actor.
+   - A plain user (or `#uid`) becomes "user U", unless U gains nothing by the rule above.
 6. Findings are deduplicated on path + actor + victim + evidence, then sorted by victim,
    then by path, then by evidence (`dedupeAndSort`).
 
@@ -156,14 +295,12 @@ findings (`sudoersExposureFindings`) explicitly set `Finding.Sev = probe.SevLow`
 
 ## Not reported
 
-- **Admin groups**: a rule for `%sudo`, `%wheel`, `%admin` or `%root` (`probe.AdminGroups`
-  in `actors`). Members already hold root.
-- **Admin users**: a rule for a user who is in `sudo`/`wheel`/`admin`/`root`
-  (`t.AdminUsers()` in `actors`), e.g. `alice ALL=(ALL) NOPASSWD: /usr/bin/find` with
-  `alice` in `sudo`. The same users are left out of a `%group` rule's member list, and a
-  `%group` rule whose members are all admin users is not reported. This matches T-15
-  and T-17. On the `sudo -n -l` route the parsed user is the account running the tool,
-  so an admin running it as themselves sees T-01 clean for their own rules.
+- **Admin users and groups who gain nothing**: a grant to a `sudo`/`wheel`/`admin`/`root`
+  member (directly or via `%group`) who already holds `NOPASSWD: ALL` as root, or a
+  password-required grant to a member who already holds a password-required `ALL` as
+  root (e.g. stock `%sudo ALL=(ALL:ALL) ALL` plus `alice ALL=(root) /usr/bin/find`).
+  An admin group with no members is not reported. A `NOPASSWD` grant to a member whose
+  own `ALL` needs a password **is** reported (see Actors).
 - **Root or uid-0 actors**: user `root`, or any account whose uid in `/etc/passwd` is 0
   (`actors`).
 - **Impersonating yourself**: the actor is the victim, e.g. `alice ALL=(alice) ...` (`actors`).
@@ -186,6 +323,28 @@ findings (`sudoersExposureFindings`) explicitly set `Finding.Sev = probe.SevLow`
   bob's home) (`sensitiveForVictim`).
 - **Binaries only the victim can write**: e.g. `alice ALL=(svc) /opt/svc.sh` with the
   script owned by `svc`, mode 0755 (`WritableFor(perm, victim, ...)`).
+- **Missing target under a non-creatable ancestor**: a non-existent sudo target
+  whose nearest existing ancestor directory the actor cannot write
+  (`missingTargetCap` returns false), e.g. `/usr/local/bin/absent.sh` under a
+  root-owned `0755` `/usr/local/bin`.
+- **Relative command when the invoker cannot control PATH**: a readable sudo script
+  that calls a relative command is **not** reported when `secure_path` is in effect
+  for the invoker (and no `setenv`), **or** when sudo's environment handling wipes the
+  caller's `PATH` — e.g. the RHEL/CentOS stock `Defaults env_keep = "COLORS ..."`,
+  which replaces the keep list and drops `PATH` even with no `secure_path`
+  (VM-verified: the hijack fails, the system `gzip` runs). An `exempt_group` member,
+  conversely, keeps their `PATH` despite `secure_path` and **is** reported.
+  Absolute-only and builtins-only scripts are never reported, with or without
+  `secure_path`.
+- **A `git` hook subcommand without a writable repo on modern git**: `sudo git pull`
+  on git ≥ 2.35.2 with no covering `safe.directory` drops to **LOW unconfirmed**, not
+  a confirmed finding (the ownership check blocks an attacker-owned repo). A `git
+  fetch` or `git status` grant is not reported at all (no hook). A `NOEXEC:` git rule
+  is not reported (the hook exec is blocked).
+- **Package-manager install pinned to a specific package**: `snap install
+  /opt/pinned.snap` (no wildcard) is not reported; the wildcard form `snap install *`
+  (and `dpkg -i *`, `rpm -i *`, `pip install *`, `apt-get install *`, `yum
+  localinstall *`) is, because the wildcard makes the package attacker-controllable.
 - **Ignored drop-ins**: `/etc/sudoers.d` files with a `.` or a trailing `~` in their names.
 - **Untrusted sudoers sources**: `/etc/sudoers` or a drop-in that sudo itself would
   refuse — world-writable, not owned by uid 0, or group-writable by a non-root group
@@ -296,7 +455,8 @@ Assumed input: `/etc/sudoers.d/custom` is `0644 root:root` and contains
       severity: LOW
       effect: read sudoers policy rules directly without authenticating to sudo
       who:    any user on the system -> sudoers policy contents (allowed commands, run-as accounts and NOPASSWD rules)
-      abuse:  cat /etc/sudoers.d/custom   # confirm exposure (fix: chmod 0440 /etc/sudoers.d/custom && chown root:root /etc/sudoers.d/custom)
+      abuse:  chmod 0440 /etc/sudoers.d/custom && chown root:root /etc/sudoers.d/custom
+      exploit:  cat /etc/sudoers.d/custom   # read the sudoers policy directly without authenticating to sudo
 ```
 
 ### Clean
@@ -317,23 +477,22 @@ root ALL=(ALL:ALL) ALL
 false  T-01   Sudo rules that allow privilege escalation
 ```
 
-### Positive: `sudo -n -l` with a readable drop-in (VM-verified)
+### Positive: `sudo -n -l` fallback with a readable drop-in
 
-Captured on Ubuntu 16.04 (2026-12-21), scanning as the non-admin seed user `zzlinum`.
-`/etc/sudoers` is `0440`, `/etc/sudoers.d/zz-linum-rule` (`0440`) holds
-`zzlinum ALL=(root) NOPASSWD: /usr/bin/find`, and `/etc/sudoers.d/zz-linum-defaults`
-(`0644`) holds `Defaults:zzlinum !lecture`. Before the fix, only the LOW exposure was
-reported. After it:
+Assumed state: scanning as non-admin user `alice` when `/etc/sudoers` is `0440`,
+`/etc/sudoers.d/alice-rule` (`0440`) holds `alice ALL=(root) NOPASSWD: /usr/bin/find`,
+and `/etc/sudoers.d/alice-defaults` (`0644`) holds `Defaults:alice !lecture`. The scan
+reports both the rule (via `sudo -n -l`) and the readable drop-in exposure:
 
 ```text
-[!] sudo -l user zzlinum may run '/usr/bin/find' as root with no password
+[!] sudo -l user alice may run '/usr/bin/find' as root with no password
       severity: CRITICAL
-[!] /etc/sudoers.d/zz-linum-defaults is readable by any user on the system (0644 root:root), exposing sudoers policy
+[!] /etc/sudoers.d/alice-defaults is readable by any user on the system (0644 root:root), exposing sudoers policy
       severity: LOW
 ```
 
-On CentOS Stream 10, `/etc/sudoers.d` is `0750`, so the non-admin user cannot list it.
-The fallback ran there before and after the fix, and reported the `find` rule.
+Where `/etc/sudoers.d` is `0750` (as on RHEL/CentOS), a non-admin user cannot list the
+drop-in directory, and the `sudo -n -l` fallback still reports the `find` rule.
 
 ### Unavailable
 
@@ -344,7 +503,7 @@ required`):
 ```
 
 [+] T-01 - Sudo rules that allow privilege escalation
-[error] could not complete: /etc/sudoers is not readable and 'sudo -n -l' gave nothing (it needs a password, or sudo is unavailable); run as root, or run 'sudo -l' by hand
+[error] could not complete: /etc/sudoers is not readable and 'sudo -n -l' gave nothing (it needs a password, or sudo is unavailable); run as root, or run 'sudo -l' by hand. If the current account is in sudo/wheel/admin, sudo likely works but is password-gated; that is not a passwordless escalation - confirm it interactively
 ```
 
 ```
@@ -359,6 +518,10 @@ drop-in, no finding):
 ```
 
 ## Confirm by hand
+
+The scanner prints this verification as each finding's `confirm:` line: `sudo -n -l` —
+run as the named account it lists the commands that account may run, and as whom.
+
 
 - As root: `cat /etc/sudoers /etc/sudoers.d/*` and `sudo -l -U <user>`. As the user: `sudo -l`.
 - Check the run-as list (a `(:group)`-only run-as is not a user change) and the host field
@@ -399,10 +562,12 @@ systemd sets `SYSTEMD_PAGERSECURE`).
 
 ## Known limits
 
-- **Admin status is assumed from group membership.** Membership of
-  `sudo`/`wheel`/`admin`/`root` is taken to mean root on this host, as in T-15/T-17. A
-  host where `%sudo` has no sudoers grant would have such a user's own rules hidden.
-  Membership comes from `/etc/group` and `/etc/passwd` only (no LDAP/SSSD).
+- **Admin "nothing new" is read from the policy.** Whether an admin member already holds
+  `ALL` (with or without a password) is read from the parsed rules; on a partial policy
+  (drop-ins only) a password-required `ALL` is assumed. `Defaults !authenticate`
+  (global or scoped) is not modelled, so it does not turn a password-required grant
+  into a passwordless one. Membership comes from `/etc/group` and `/etc/passwd` only
+  (no LDAP/SSSD).
 - **No host filter on the `sudo -l` route.**
 - **`sudo -l` per-command defaults are ignored.** The "Runas and Command-specific
   defaults" block is not parsed, so `Defaults!cmd noexec` is not honoured on that route.
@@ -412,16 +577,19 @@ systemd sets `SYSTEMD_PAGERSECURE`).
   allow vim).
 - **Cmd-scoped `!noexec` is overridden.** `effectiveNoExec` checks the user-scoped
   noexec first, so `Defaults!cmd !noexec` cannot undo a global `noexec`.
-- **`NOPASSWD` is per rule, not per command.** `NOPASSWD:` anywhere on the line marks
-  every command on it, and a later `PASSWD:` tag does not reset it.
+- **`NOPASSWD` is per command for T-01 rule findings** (`Cmnd.NoPasswd`, reset by
+  `PASSWD:`); T-02's LD_PRELOAD route still uses the rule-level `Rule.NoPasswd`.
 - **Negated hosts are treated as positive.** `ALL, !thishost` is kept.
 - **FQDN mismatches drop rules.** A rule naming the FQDN is dropped when only the short
   name can be resolved.
 - **Rule finding paths do not name the drop-in.** Escalation-rule findings always report
   `/etc/sudoers` (or `sudo -l`), even when the rule came from `/etc/sudoers.d/<file>`
   (policy-exposure findings do report the exact `/etc/sudoers.d/<file>` path).
-- **Not followed or not recognised:** `@include`/`@includedir` outside `/etc/sudoers.d`,
-  digest-prefixed specs (`sha256:... /path`), and inline `#` comments.
+- **Not recognised:** digest-prefixed specs (`sha256:... /path`) and inline `#`
+  comments. Included files outside `/etc/sudoers.d` are parsed for rules but are not
+  checked by the policy-exposure (readable sudoers) finding.
+- **`/etc/sudoers.d` is read even when no `#includedir` names it** (pre-existing; can
+  over-report a drop-in sudo would not load).
 - **`sudoedit` sensitivity is a fixed list.** Only the paths in `sensitiveEditTargets`
   (and, for another victim, their home directory) count. A grant on some other file that
   root executes or trusts (an application's startup script, a `/usr/local/bin`
@@ -434,6 +602,24 @@ systemd sets `SYSTEMD_PAGERSECURE`).
 - **GTFOBins commands use the base name.** When a rule grants a non-standard path (e.g.
   `/opt/x/find`), the printed `sudo find ...` may resolve to a different binary and be
   refused.
+- **Relative-command detection is static and shell-only.** `relativeCommandCaps` reads
+  the script directly executed by sudo (a shell shebang); `sudo bash x.sh` — where the
+  script is an *argument*, not the program — is not followed, and a command the script
+  reaches only through a variable or substitution is not detected. The PATH-route
+  gate (`pathRoute`) is per-invoker but has no host filter on the `sudo -l` route. On
+  a non-root scan the compiled-in baseline is not visible, so upstream sudo's defaults
+  are assumed (`PATH` kept); a non-default build (e.g. no `PATH` in the compiled
+  `env_keep`) could then be slightly over-reported from `sudo -l` alone.
+- **Git-hook detection assumes the live `git`.** The version comes from `git
+  --version` on the target; a rule naming a non-standard `git` path, or a target where
+  `git` cannot be run, yields a LOW unconfirmed verdict. `safe.directory` is checked
+  only in `/etc/gitconfig` and root's global config, and only for the `*` wildcard; a
+  specific-path `safe.directory` matching the attacker's repo is not modelled.
+- **Password-gated sudo is context, never a finding.** When the sudoers file is
+  unreadable and `sudo -n -l` needs a password (the Payday case), the check returns
+  `error`; its message notes that admin-group (`sudo`/`wheel`/`admin`) membership means
+  sudo is likely available but password-gated — explicitly *not* a passwordless
+  escalation. Membership alone is never reported as a finding (LESSONS-LEARNED §3).
 
 ## Tests
 
@@ -444,13 +630,19 @@ systemd sets `SYSTEMD_PAGERSECURE`).
 - `TestRuleWithoutRunAsDefaultsToRoot`: an empty run-as list means root.
 - `TestRuleGrantedToNonAdminGroup`: `%devs` is reported as `group devs`.
 - `TestRuleGrantedToAdminGroupIsNotEscalation`: `%sudo` is not reported.
-- `TestDirectRuleForAdminUserNotReported`: `alice` in `sudo` with a direct `find` rule is not reported.
-- `TestGroupRuleListsOnlyNonAdminMembers`: `%ops` = `alice` (in `sudo`), `bob` is reported with `bob` only.
+- `TestDirectRuleForAdminUserNotReported`: `alice` in `sudo` with `NOPASSWD: ALL` and a direct `find` rule is not reported.
+- `TestNoPasswdRuleForPasswordAdminReported`: `alice` in `sudo` (password `ALL`) with `NOPASSWD: find` is reported.
+- `TestPasswordRuleForPasswordAdminNotReported`, `TestPasswdTagResetsNoPasswdForAdmin`: password-required grants to that admin are not reported.
+- `TestAdminGroupNoPasswdBreakoutReported`: `%sudo ... NOPASSWD: find` next to `%sudo ALL=(ALL:ALL) ALL` is reported as `group sudo (alice)`.
+- `TestGroupRuleListsOnlyNonAdminMembers`: `%ops` = `alice` (in `sudo`, `NOPASSWD: ALL`), `bob` is reported with `bob` only.
+- `TestInvokerOwnedGroupWritableTargetReported`, `TestInvokerOwnedGroupAndWorldWritableTargetReported`, `TestMissingTargetInvokerOwnedGroupWritableDirReported`, `TestUIDInvokerTokenOwnedTargetReported`: an invoker-owned `0775`/`0777` target (or ancestor dir) whose group excludes the invoker is reported; `TestUnrelatedInvokerGroupWritableTargetNotReported` is the negative control.
+- `TestUIDUserSpecLineParsed`, `TestUnknownUIDUserSpecKept`, `TestCommentsStillIgnored`: `#uid` user specs are parsed; real comments are not.
+- `TestIncludeDirectivesFollowed`, `TestIncludeFromDropInAndLoop`, `TestIncludedWorldWritableFileIgnored`: `@include`/`#includedir` are followed (relative, dotted-name skip, loop, refused file).
 - `TestSudoeditSudoersReported`: `sudoedit /etc/sudoers.d/app` as root is reported.
 - `TestSudoeditNonSensitiveNotReported`: `sudoedit /var/www/site/config.php` is not reported.
 - `TestSudoeditOtherUserHome`: `(bob) sudoedit /home/bob/.profile` is reported as alice -> bob.
 - `TestSudoeditUnderNoexecStillReported`: `Defaults noexec` does not suppress a `sudoedit` grant.
-- `TestSudoeditAdminUserNotReported`: `alice` in `sudo` with a `sudoedit` grant is not reported.
+- `TestSudoeditAdminUserNotReported`: `alice` in `sudo` (password `ALL`) with a password-required `sudoedit` grant is not reported.
 - `TestCmndAliasExpansion`: a `Cmnd_Alias` is expanded.
 - `TestUserAndRunasAliasExpansion`: `User_Alias` and `Runas_Alias` are expanded (alice -> svc).
 - `TestUserToUserEscalation`: `(bob)` vim gives `user alice -> bob` and `sudo -u bob vim`.
@@ -499,8 +691,57 @@ systemd sets `SYSTEMD_PAGERSECURE`).
 - `TestStockModeRootAndAdminGroupNotReported`: `0440 root:root`, `0440 root:sudo`, and `0440` on an empty group are not reported.
 - `TestGroupReadableSudoersNonAdminGroupReported`: `0440 root:devs` when `devs` contains unprivileged user `alice` is reported at `LOW` severity.
 - `TestExposedDropInReportedWhenMainSudoersMissing`: a readable `0644` drop-in with active content is reported even when `/etc/sudoers` is absent/unreadable and `sudo -n -l` is unavailable.
-- `TestReadableDropInDoesNotSuppressSudoListFallback`: regression for the VM finding; the `sudo -l` rule (find, CRITICAL) and the `0644` drop-in exposure are both reported.
+- `TestReadableDropInDoesNotSuppressSudoListFallback`: the `sudo -l` rule (find, CRITICAL) and the `0644` drop-in exposure are both reported.
 - `TestPartialPolicyWithoutFindingsIsUnavailable`: T-01 and T-02 return `Unavailable` with the partial-policy message.
 - `TestGroupReadableSudoersUnknownMembershipNotReported`: a `0440` file owned by a GID missing from `/etc/group` is not reported.
 
-The LD_PRELOAD tests in the same file belong to T-02.
+Missing-target tests (`missingtarget_test.go`):
+
+- `TestMissingTargetWritableAncestorReported`: a non-existent target under a writable `/home/nibbler` is reported with a `mkdir -p` command.
+- `TestMissingTargetNonWritableAncestorNotReported`: a non-existent target under a root-owned `/usr/local/bin` is not reported.
+- `TestExistingTargetWritableStillReported`: the existing-writable-binary branch is unchanged.
+- `TestInvokerWriterOverlapPeerHomeNotReported`: existing and missing targets inside another user's `0700` home are not reported for `val28_low`.
+- `TestInvokerWriterOverlapUnrelatedOwnerInReadableDir`: an unrelated user is not reported for a peer-owned `0755` script.
+- `TestInvokerWriterOverlapGroupAndAll`: matching `%group` and `ALL` rules stay reported; a non-member is not.
+
+Relative-command tests (`relcmd_test.go`):
+
+- `TestPreviseRelativeCommandNoSecurePathReported`: a readable shell script calling a relative command with no `secure_path` is a PATH hijack.
+- `TestPreviseSecurePathSuppresses` / `TestPreviseScopedSecurePathSuppresses`: a global or scoped `secure_path` suppresses it.
+
+PATH-route tests (`pathenv_test.go`), covering the compiled-in baseline and `env_keep`/`setenv`/`exempt_group` handling:
+
+- `TestParseSudoVUbuntu1816` / `TestParseSudoVCentOS10` / `TestParseSudoVNonRootIsNotObserved`: parsing the root `sudo -V` baseline across Debian/Ubuntu and RHEL/CentOS builds, and falling back to upstream defaults when it is not observable (non-root, or `sudo -l` output).
+- `TestPathInList` / `TestPathKeptInEnvResetAndDelete`: `=` replace (RHEL `env_keep = "COLORS ..."` drops `PATH`), `+=`/`-=`/`!env_keep`, wildcard and `=value` entries, and `!env_reset` with `env_delete`/`env_check`.
+- `TestPreviseRHELEnvKeepWithoutSecurePathNotReported`: the motivating case — no `secure_path` but the stock `env_keep =` drops `PATH`, so **not** reported. `TestPreviseRHELEnvKeepPlusPathReported` (a later `env_keep += PATH` re-enables it) and `TestPreviseRHELNoEnvResetReported` (`!env_reset` keeps `PATH`) are the matching positives.
+- `TestPreviseSetenvTagBeatsSecurePath` / `TestPreviseDefaultsSetenvWithRHELEnvKeepReported` / `TestPreviseNoSetenvTagOverridesDefaultsSetenv`: the `setenv` route, with the `sudo PATH=... <cmd>` command form, and `NOSETENV:` overriding it.
+- `TestPreviseExemptGroupBypassesSecurePath`: an `exempt_group` member keeps `PATH` despite `secure_path`.
+- `TestPreviseCompiledSecurePathSuppresses` / `TestPreviseObservedKeepWithoutPathSuppresses`: a `--with-secure-path` build, and an observed baseline whose keep list lacks `PATH`, both suppress from `sudo -V` alone.
+- `TestSanitizedForDiscardsRootScopedLeaks` / `TestPreviseRootScopedLeakIgnored`: a `Defaults:root` change that leaks into root's `sudo -V` is not taken as the baseline for other users.
+- `TestPreviseScopedEnvKeepPathOnlyForThatUser`: a `Defaults:<user> env_keep += PATH` re-enables the hijack for that user only.
+- `TestPreviseSudoLRHELEnvKeepNotReported` / `TestPreviseSudoLUpstreamReported` / `TestPreviseSudoLSecurePathNotReported`: the non-root `sudo -l` route reading `env_keep`/`secure_path` from the Matching Defaults block over the upstream baseline.
+- `TestPreviseAbsoluteCommandsOnlyNotReported`, `TestPreviseBuiltinsOnlyNotReported`, `TestPreviseNoShebangNotReported`: the negative cases.
+- `TestSecurePathNegationOrderSensitive`: order-sensitive `secure_path=` / `!secure_path` handling, including scoped `Defaults:alice !secure_path` overriding a global `secure_path`.
+- `TestPreviseNoExecSuppressesRelativeCommand`: per-command `NOEXEC:` and global `Defaults noexec` suppress relative-command findings.
+- `TestFirstRelativeCommandShellParsingCoversLiveFPs`: heredocs, here-strings, redirections, `for`/`select`/`case` headers and patterns, function headers, arithmetic expansion, and command-substitution extraction (`$(...)` and `` `...` ``).
+
+Package-manager tests (`pkgmgr_test.go`):
+
+- `TestPackageManagerWildcardsExploitable`: `snap install *`, `dpkg -i *`, `rpm -ivh *`, `pip install *`, `apt-get install *`, `yum localinstall *` are matched.
+- `TestPackageManagerPinnedFileNotExploitable`: a pinned specific package is not.
+
+Git-hook tests (`githooks_test.go`):
+
+- `TestGitPullOldGitConfirmed`: git 2.7.4 + `git pull` is CONFIRMED (post-merge).
+- `TestGitCheckoutOldGitPostCheckout`: `git checkout` maps to post-checkout.
+- `TestGitPullNewGitUnconfirmedLow`: git 2.52.0 without `safe.directory` is LOW unconfirmed.
+- `TestGitPullNewGitSafeDirectoryWildcardConfirmed` / `TestGitPullNewGitSafeDirectorySingleQuotedConfirmed`: double- or single-quoted `safe.directory = *` on modern git is CONFIRMED.
+- `TestGitPullUnknownVersionLow`: no `git` command → LOW unconfirmed.
+- `TestGitFetchNotReported`, `TestGitStatusNotReported`, `TestGitPullNoexecNotReported`, `TestGitPullAdminUserNotReported`: the negative cases.
+- `TestGitDashCWithWritableRootRepoConfirmedOnModernGit`, `TestGitDashCWithWritableConfigReported`: pinned root-owned repo with writable `.git/hooks` or `.git/config` is CONFIRMED even on git 2.52.0.
+- `TestGitDashCWithCleanRootRepoNotReported`: clean root-owned pinned repo emits no finding.
+- `TestGitDashCWithOtherOwnerVersionGated`: non-root/non-victim pinned repo follows the git version / `safe.directory` gate.
+- `TestGitDashCAndDashCOptionParsing`: `-C`, `-c`, `--work-tree`, `--git-dir=` parsing and unpinned `-c` fallback.
+- `TestGitDashCOtherUserWritableNotReported`: pinned repo writable only by another user is not reported.
+
+The LD_PRELOAD and interpreter-variable tests in the same package belong to T-02.

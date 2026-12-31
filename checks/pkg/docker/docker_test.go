@@ -1,6 +1,7 @@
 package docker
 
 import (
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -549,5 +550,269 @@ func TestDockerGroupStaleSocketFallsBackToUnitCheck(t *testing.T) {
 	env.Symlink("/lib/systemd/system/docker.socket", "/etc/systemd/system/sockets.target.wants/docker.socket")
 	if ex, reason := scan(env.Target()); !ex || !strings.Contains(reason, "alice") {
 		t.Fatalf("enabled docker.socket: member must be reported: %v %s", ex, reason)
+	}
+}
+
+// overlay2Env builds a <data-root>/overlay2 tree with one layer whose diff holds
+// (optionally) a SUID-root binary. overlay2Mode sets the traversal mode on the
+// overlay2 and <id> directories (0711/0755 = world-traversable, 0700 = blocked).
+func overlay2Env(t *testing.T, dataRoot string, overlay2Mode os.FileMode, withSuid bool) *probetest.Env {
+	id := "d863c4625ef6"
+	diff := dataRoot + "/overlay2/" + id + "/diff"
+	env := probetest.New(t).
+		Mkdir(dataRoot, 0o711).
+		Mkdir(dataRoot+"/overlay2", overlay2Mode).
+		Mkdir(dataRoot+"/overlay2/"+id, overlay2Mode).
+		Mkdir(diff, 0o755)
+	if withSuid {
+		env.Mkdir(diff+"/bin", 0o755).
+			Write(diff+"/bin/bash", os.ModeSetuid|0o755, "ELF")
+	}
+	return env
+}
+
+func TestOverlay2WorldTraversableWithSuidRootIsCritical(t *testing.T) {
+	env := overlay2Env(t, "/var/lib/docker", 0o711, true)
+	ex, reason := scan(env.Target())
+	if !ex || !strings.Contains(reason, "CRITICAL") {
+		t.Fatalf("world-traversable overlay2 with a SUID-root layer binary must be CRITICAL: %v %s", ex, reason)
+	}
+	for _, want := range []string{"CVE-2021-41091", "/overlay2/d863c4625ef6/diff/bin/bash", "any user on the system", "-> root"} {
+		if !strings.Contains(reason, want) {
+			t.Errorf("missing %q in: %s", want, reason)
+		}
+	}
+}
+
+func TestOverlay2DefaultModeIsQuiet(t *testing.T) {
+	// Stock Docker keeps overlay2 and the layer dirs 0700 root:root: a non-root
+	// user cannot traverse in, even though a SUID-root binary sits inside.
+	env := overlay2Env(t, "/var/lib/docker", 0o700, true)
+	if ex, reason := scan(env.Target()); ex {
+		t.Fatalf("0700 overlay2 blocks traversal and must be quiet even with a SUID binary inside: %s", reason)
+	}
+}
+
+func TestOverlay2TraversableNoSuidIsLowUnconfirmed(t *testing.T) {
+	env := overlay2Env(t, "/var/lib/docker", 0o711, false)
+	ex, reason := scan(env.Target())
+	if !ex || !strings.Contains(reason, "LOW") || !strings.Contains(reason, "unconfirmed") {
+		t.Fatalf("a traversable diff with no SUID binary must be LOW unconfirmed: %v %s", ex, reason)
+	}
+	if strings.Contains(reason, "CRITICAL") {
+		t.Errorf("must not be CRITICAL without a reachable SUID-root binary: %s", reason)
+	}
+}
+
+func TestOverlay2SuidNotWorldExecIsNotCritical(t *testing.T) {
+	// 4750 root:root: a non-root, non-group user cannot execute it -> no confirmed
+	// root path (the diff is still traversable, so it drops to the LOW signal).
+	id := "d863c4625ef6"
+	diff := "/var/lib/docker/overlay2/" + id + "/diff"
+	env := probetest.New(t).
+		Mkdir("/var/lib/docker", 0o711).
+		Mkdir("/var/lib/docker/overlay2", 0o711).
+		Mkdir("/var/lib/docker/overlay2/"+id, 0o711).
+		Mkdir(diff, 0o755).
+		Mkdir(diff+"/bin", 0o755).
+		Write(diff+"/bin/su", os.ModeSetuid|0o750, "ELF")
+	ex, reason := scan(env.Target())
+	if ex && strings.Contains(reason, "CRITICAL") {
+		t.Fatalf("a 4750 (not world-exec) SUID binary is not a confirmed non-root path: %s", reason)
+	}
+}
+
+func TestOverlay2DataRootFromDaemonJSON(t *testing.T) {
+	// daemon.json points the data-root at a non-default directory: it must still
+	// be inspected.
+	env := overlay2Env(t, "/srv/docker", 0o711, true).
+		Write("/etc/docker/daemon.json", 0o644, `{"data-root": "/srv/docker"}`).
+		Write("/usr/bin/docker", 0o755, "x")
+	ex, reason := scan(env.Target())
+	if !ex || !strings.Contains(reason, "CRITICAL") || !strings.Contains(reason, "/srv/docker/overlay2") {
+		t.Fatalf("non-default data-root from daemon.json must be inspected: %v %s", ex, reason)
+	}
+}
+
+func TestOverlay2NosuidMountNeutralisesCritical(t *testing.T) {
+	// A nosuid mount kills the setuid bit, so the SUID binary is not a root path
+	// (the traversable diff still yields the LOW signal, but never CRITICAL).
+	env := overlay2Env(t, "/var/lib/docker", 0o711, true).
+		WithMounts("overlay / overlay rw,relatime 0 0", "/dev/sda1 /var/lib/docker ext4 rw,nosuid,relatime 0 0")
+	ex, reason := scan(env.Target())
+	if ex && strings.Contains(reason, "CRITICAL") {
+		t.Fatalf("a nosuid data-root mount must not yield a CRITICAL SUID path: %s", reason)
+	}
+}
+
+// --- Daemon listeners beyond the fixed socket paths (listeners.go) ---
+
+// procTCPListen renders a /proc/net/tcp body with the given ports in LISTEN state
+// (local address 127.0.0.1, which is enough for listeningTCPPorts, keyed by port).
+func procTCPListen(ports ...int) string {
+	b := "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+	for i, p := range ports {
+		b += fmt.Sprintf("   %d: 0100007F:%04X 00000000:0000 0A 00000000:00000000 00:00000000 00000000    0        0 100 1 ffff 100 0 0 10 0\n", i, p)
+	}
+	return b
+}
+
+// dockerdCmdline writes a running dockerd process with the given argv.
+func dockerdCmdline(env *probetest.Env, pid string, argv ...string) *probetest.Env {
+	return env.Write("/proc/"+pid+"/cmdline", 0o444, strings.Join(argv, "\x00")+"\x00")
+}
+
+func TestDockerTCPWithoutTLSReportedHigh(t *testing.T) {
+	env := probetest.New(t).
+		Write("/usr/bin/dockerd", 0o755, "x").
+		Write("/proc/net/tcp", 0o444, procTCPListen(2375))
+	dockerdCmdline(env, "1234", "dockerd", "-H", "fd://", "-H", "tcp://127.0.0.1:2375", "--containerd=/run/containerd/containerd.sock")
+	ex, reason := scan(env.Target())
+	if !ex || !strings.Contains(reason, "HIGH") {
+		t.Fatalf("dockerd -H tcp://127.0.0.1:2375 without TLS must be HIGH: %v %s", ex, reason)
+	}
+	for _, want := range []string{"tcp://127.0.0.1:2375", "/_ping", "docker -H tcp://127.0.0.1:2375 run", "any local user", "-> root"} {
+		if !strings.Contains(reason, want) {
+			t.Errorf("missing %q in: %s", want, reason)
+		}
+	}
+	if strings.Contains(reason, "CRITICAL") {
+		t.Errorf("tcp API finding is HIGH, not CRITICAL: %s", reason)
+	}
+}
+
+func TestDockerTCPFlagEqualsFormParsed(t *testing.T) {
+	// --host=tcp://0.0.0.0:2375 (the --flag=value form) bound to all interfaces.
+	env := probetest.New(t).
+		Write("/usr/bin/dockerd", 0o755, "x").
+		Write("/proc/net/tcp", 0o444, procTCPListen(2375))
+	dockerdCmdline(env, "7", "dockerd", "--host=tcp://0.0.0.0:2375")
+	ex, reason := scan(env.Target())
+	if !ex || !strings.Contains(reason, "HIGH") || !strings.Contains(reason, "0.0.0.0:2375") {
+		t.Fatalf("--host=tcp://0.0.0.0:2375 must parse and report HIGH: %v %s", ex, reason)
+	}
+	if !strings.Contains(reason, "route to") {
+		t.Errorf("a non-loopback bind must note remote reachability: %s", reason)
+	}
+	// The printed confirm/exploit use a routable 127.0.0.1, not 0.0.0.0.
+	if !strings.Contains(reason, "http://127.0.0.1:2375/_ping") {
+		t.Errorf("confirm should target 127.0.0.1 for a 0.0.0.0 bind: %s", reason)
+	}
+}
+
+func TestDockerTCPWithTLSVerifyIsQuiet(t *testing.T) {
+	env := probetest.New(t).
+		Write("/usr/bin/dockerd", 0o755, "x").
+		Write("/proc/net/tcp", 0o444, procTCPListen(2376))
+	dockerdCmdline(env, "1234", "dockerd", "--tlsverify", "-H", "tcp://0.0.0.0:2376")
+	if ex, reason := scan(env.Target()); ex {
+		t.Fatalf("a TCP endpoint behind --tlsverify must be quiet: %s", reason)
+	}
+}
+
+func TestDockerTCPConfiguredButNotListeningIsInert(t *testing.T) {
+	// daemon.json names a tcp host but nothing is listening on the port: LOW/inert,
+	// never a live HIGH root path.
+	env := probetest.New(t).
+		Write("/usr/bin/dockerd", 0o755, "x").
+		Write("/etc/docker/daemon.json", 0o644, `{"hosts": ["tcp://127.0.0.1:2375"]}`).
+		Write("/proc/net/tcp", 0o444, procTCPListen()) // nothing listening
+	ex, reason := scan(env.Target())
+	if ex && strings.Contains(reason, "HIGH") {
+		t.Fatalf("a configured-but-not-listening tcp host must not be HIGH: %s", reason)
+	}
+	if !ex || !strings.Contains(reason, "LOW") || !strings.Contains(reason, "inert") {
+		t.Fatalf("a configured-but-not-listening tcp host should be LOW/inert: %v %s", ex, reason)
+	}
+}
+
+func TestDockerTCPFromDaemonJSONHostsReported(t *testing.T) {
+	env := probetest.New(t).
+		Write("/usr/bin/dockerd", 0o755, "x").
+		Write("/etc/docker/daemon.json", 0o644, `{"hosts": ["unix:///var/run/docker.sock", "tcp://127.0.0.1:2375"]}`).
+		Write("/proc/net/tcp", 0o444, procTCPListen(2375))
+	ex, reason := scan(env.Target())
+	if !ex || !strings.Contains(reason, "HIGH") || !strings.Contains(reason, "tcp://127.0.0.1:2375") {
+		t.Fatalf("tcp host from daemon.json hosts must be reported: %v %s", ex, reason)
+	}
+}
+
+func TestDockerCustomUnixSocket0666Reported(t *testing.T) {
+	env := probetest.New(t).
+		Write("/usr/bin/dockerd", 0o755, "x").
+		Socket("/srv/fnf5/docker.sock", 0o666)
+	dockerdCmdline(env, "1234", "dockerd", "-H", "fd://", "-H", "unix:///srv/fnf5/docker.sock")
+	ex, reason := scan(env.Target())
+	if !ex || !strings.Contains(reason, "CRITICAL") {
+		t.Fatalf("a 0666 custom -H unix socket must be CRITICAL (gains root): %v %s", ex, reason)
+	}
+	for _, want := range []string{"/srv/fnf5/docker.sock", "any user on the system", "docker -H unix:///srv/fnf5/docker.sock run"} {
+		if !strings.Contains(reason, want) {
+			t.Errorf("missing %q in: %s", want, reason)
+		}
+	}
+}
+
+func TestDockerCustomUnixSocketStockModeIsQuiet(t *testing.T) {
+	// 0660 root:docker with an empty docker group confers nothing: negative control.
+	env := probetest.New(t).
+		WithGroups(map[string]int{"root": 0, "docker": 998}).
+		Write("/usr/bin/dockerd", 0o755, "x").
+		Socket("/srv/fnf5/docker.sock", 0o660).
+		Chown("/srv/fnf5/docker.sock", 0, 998)
+	dockerdCmdline(env, "1234", "dockerd", "-H", "unix:///srv/fnf5/docker.sock")
+	if ex, reason := scan(env.Target()); ex {
+		t.Fatalf("a stock 0660 root:docker custom socket with an empty group must be quiet: %s", reason)
+	}
+}
+
+func TestDockerCustomUnixSocketResolvingToFixedNotDoubleReported(t *testing.T) {
+	// -H unix:///var/run/docker.sock is a fixed path handled by docker.go; the
+	// listener scan must not report it a second time.
+	env := probetest.New(t).
+		Write("/usr/bin/dockerd", 0o755, "x").
+		Socket("/var/run/docker.sock", 0o666)
+	dockerdCmdline(env, "1234", "dockerd", "-H", "unix:///var/run/docker.sock")
+	_, reason := scan(env.Target())
+	if strings.Count(reason, "/var/run/docker.sock") > 1 && strings.Count(reason, "severity:") != 1 {
+		t.Fatalf("the fixed docker.sock must be reported exactly once: %s", reason)
+	}
+}
+
+func TestDockerExecStartDropInTCPReported(t *testing.T) {
+	// No running dockerd in /proc; the tcp host comes from a systemd drop-in
+	// ExecStart (the reset "ExecStart=" then a new value), and the port is listening.
+	env := probetest.New(t).
+		Write("/usr/bin/dockerd", 0o755, "x").
+		Write("/usr/lib/systemd/system/docker.service", 0o644, "[Service]\nExecStart=/usr/bin/dockerd -H fd://\n").
+		Write("/etc/systemd/system/docker.service.d/fn.conf", 0o644, "[Service]\nExecStart=\nExecStart=/usr/bin/dockerd -H fd:// -H tcp://127.0.0.1:2375\n").
+		Write("/proc/net/tcp", 0o444, procTCPListen(2375))
+	ex, reason := scan(env.Target())
+	if !ex || !strings.Contains(reason, "HIGH") || !strings.Contains(reason, "tcp://127.0.0.1:2375") {
+		t.Fatalf("tcp host from a systemd ExecStart drop-in must be reported: %v %s", ex, reason)
+	}
+}
+
+func TestPodmanSystemServiceTCPReported(t *testing.T) {
+	env := probetest.New(t).
+		Write("/proc/net/tcp", 0o444, procTCPListen(8888)).
+		Write("/proc/4321/status", 0o444, "Name:\tpodman\nUid:\t0\t0\t0\t0\n")
+	dockerdCmdline(env, "4321", "podman", "system", "service", "--time=0", "tcp://0.0.0.0:8888")
+	ex, reason := scan(env.Target())
+	if !ex || !strings.Contains(reason, "HIGH") || !strings.Contains(reason, "Podman") || !strings.Contains(reason, "tcp://0.0.0.0:8888") {
+		t.Fatalf("rootful podman system service tcp listener must be reported: %v %s", ex, reason)
+	}
+	if !strings.Contains(reason, "podman --url tcp://127.0.0.1:8888 run") {
+		t.Errorf("podman tcp exploit command missing: %s", reason)
+	}
+}
+
+func TestNoDaemonListenersWhenDockerAbsentIsClean(t *testing.T) {
+	// A listening port and a daemon.json-like file but no docker installed at all:
+	// the listener scan is gated by dockerInstalled, so it stays quiet.
+	env := probetest.New(t).
+		Write("/proc/net/tcp", 0o444, procTCPListen(2375))
+	if ex, reason := scan(env.Target()); ex {
+		t.Fatalf("no docker installed must stay clean even with a listening port: %s", reason)
 	}
 }

@@ -76,7 +76,8 @@ func scanKerberos(t probe.Target) []probe.Finding {
 			Actor:    readers,
 			Gains:    "the Kerberos principals whose keys are in the keytab",
 			Effect:   "extract long-term Kerberos keys and authenticate as the keytab's principals (a host keytab also allows forging service tickets to this host)",
-			Command:  "klist -k " + kt + "   # restrict to 0600 (owner-only) and rotate the exposed keys",
+			Command:  "restrict " + kt + " to 0600 (owner-only) and rotate the exposed keys",
+			Exploit:  "klist -k " + kt + "   # lists the principals; then kinit -k -t " + kt + " <principal> authenticates as one with no password",
 			Sev:      probe.SevHigh,
 		})
 	}
@@ -113,7 +114,8 @@ func scanKerberos(t probe.Target) []probe.Finding {
 				Actor:    readers,
 				Gains:    "the Kerberos principal in " + owner + "'s ticket cache",
 				Effect:   "reuse another account's live Kerberos TGT without a password, until it expires",
-				Command:  "KRB5CCNAME=FILE:" + cc + " klist   # restrict the cache to 0600 and its owner",
+				Command:  "restrict " + cc + " to 0600 and its owner",
+				Exploit:  "KRB5CCNAME=FILE:" + cc + " klist   # shows the live TGT; export that KRB5CCNAME to authenticate as the principal with no password",
 				Sev:      probe.SevHigh,
 			})
 		}
@@ -213,6 +215,7 @@ func scanRhosts(t probe.Target, homes []accountHome) []probe.Finding {
 			Gains:    tg.victim,
 			Effect:   effect,
 			Command:  "remove the '+' wildcard from " + tg.path + " (or delete the file); disable rlogin/rsh",
+			Exploit:  "rlogin -l " + tg.victim + " <this-host>   # from any host: passwordless login as " + tg.victim + " via the '+' trust (or: rsh <this-host> -l " + tg.victim + " id)",
 			Sev:      sev,
 		})
 	}
@@ -260,7 +263,9 @@ func scanMountCreds(t probe.Target) []probe.Finding {
 				Actor:    readers,
 				Gains:    "network share / AD account credentials (" + fields[0] + ")",
 				Effect:   "read the cleartext share password from the mount table",
-				Command:  "remount with credentials=/etc/cifs-creds (0600 root:root) instead of password= in the mount options",
+				Command:  "remount with credentials=/etc/cifs-creds (0600 root:root) instead of password= in the mount options, and rotate it",
+				Confirm:  fmt.Sprintf("grep -niE 'password=' %s", probe.ShellQuote(src)),
+				Exploit:  fmt.Sprintf("grep -niE 'password=' %s   # prints the cleartext share credential for %s", probe.ShellQuote(src), fields[0]),
 				Sev:      probe.SevHigh,
 			})
 		}
@@ -336,10 +341,12 @@ func scanTTYAudit(t probe.Target) []probe.Finding {
 	sev := probe.SevMedium
 	gains := "TTY keystrokes of audited users (commands as typed; not echo-off password input)"
 	effect := "read audited users' recorded TTY keystrokes from the audit log"
+	exploit := "aureport --tty   # replays audited users' typed commands from the audit log (not echo-off password input)"
 	if logPasswd {
 		sev = probe.SevHigh
 		gains = "TTY keystrokes of audited users, including passwords typed at prompts (log_passwd)"
 		effect = "read recorded TTY keystrokes - including passwords typed at su/sudo prompts - from the audit log"
+		exploit = "aureport --tty   # replays captured TTY input, including passwords typed at su/sudo prompts (log_passwd)"
 	}
 	return []probe.Finding{{
 		Path:     logPath,
@@ -347,7 +354,8 @@ func scanTTYAudit(t probe.Target) []probe.Finding {
 		Actor:    readers,
 		Gains:    gains,
 		Effect:   effect,
-		Command:  "aureport --tty   # restrict the log (auditd.conf log_group = root; 0600) and review pam_tty_audit scope",
+		Command:  "restrict the log (auditd.conf log_group = root; 0600) and review pam_tty_audit scope",
+		Exploit:  exploit,
 		Sev:      sev,
 	}}
 }
@@ -421,6 +429,7 @@ func scanMail(t probe.Target) []probe.Finding {
 				Gains:    owner + "'s mail (reset links, tokens, credentials)",
 				Effect:   "read another user's mail for password-reset links and credentials",
 				Command:  "chmod 0600 " + spool + "   # the stock layout is owner:mail 0660, safe only while group mail has no other login account",
+				Exploit:  "cat " + probe.ShellQuote(spool) + "   # reads " + owner + "'s mail for password-reset links and tokens",
 				Sev:      probe.SevMedium,
 			})
 		}

@@ -164,7 +164,8 @@ func scanHistories(t probe.Target, homes []accountHome) []probe.Finding {
 					Actor:    readers,
 					Gains:    gains,
 					Effect:   "harvest cleartext credentials from another account's command history",
-					Command:  fmt.Sprintf("chmod 600 %s && sed -i '%dd' %s   # defender fix: restrict permissions, purge line, and rotate credential", p, first.line, p),
+					Command:  fmt.Sprintf("chmod 600 %s, purge the line, set HISTCONTROL=ignorespace, and rotate the credential", p),
+					Exploit:  fmt.Sprintf("sed -n '%dp' %s   # prints the cleartext credential from the history line", first.line, probe.ShellQuote(p)),
 					Sev:      sev,
 				})
 			} else {
@@ -177,7 +178,8 @@ func scanHistories(t probe.Target, homes []accountHome) []probe.Finding {
 					Actor:    "any foothold running as " + owner,
 					Gains:    "exposed credentials (" + first.kind + ")",
 					Effect:   "recover cleartext passwords or API tokens left in shell/REPL history",
-					Command:  fmt.Sprintf("sed -i '%dd' %s   # defender fix: purge secret from history, set HISTCONTROL=ignorespace, and rotate credential", first.line, p),
+					Command:  fmt.Sprintf("purge the line from %s, set HISTCONTROL=ignorespace, and rotate the credential", p),
+					Exploit:  fmt.Sprintf("sed -n '%dp' %s   # prints the cleartext credential from the history line", first.line, probe.ShellQuote(p)),
 					Sev:      probe.SevMedium,
 				})
 			}

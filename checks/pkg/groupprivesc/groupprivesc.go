@@ -1,4 +1,4 @@
-// Package groupprivesc implements check T-15: membership of a Unix group that
+// Package groupprivesc implements check T-14: membership of a Unix group that
 // hands an unprivileged account a privilege-escalation or sensitive-read path.
 //
 // Some stock groups are effectively a root grant (lxd/lxc let a member launch a
@@ -236,8 +236,12 @@ func scan(t probe.Target) (bool, string) {
 				Actor:    "user " + user,
 				Gains:    r.gains,
 				Effect:   r.effect,
-				Command:  r.command,
-				Sev:      r.sev,
+				Command:  "remove " + user + " from the " + r.name + " group",
+				Exploit:  r.command,
+				// The precondition is the membership, not the mode of /etc/group, so
+				// the default `namei -l /etc/group` would be misleading here.
+				Confirm: "id " + user + "   # expect the " + r.name + " group in the list",
+				Sev:     r.sev,
 			})
 		}
 	}

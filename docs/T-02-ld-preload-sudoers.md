@@ -4,9 +4,19 @@ ATT&CK: T1574.006. Package: `checks/pkg/sudorules` (entry point `sudorules.Check
 
 ## What it looks for
 
-Any sudoers configuration that lets the invoker force `LD_PRELOAD` (or
-`LD_LIBRARY_PATH`) into a command they may run as another account. Such a command
-becomes arbitrary code execution as that account.
+Any sudoers configuration that lets the invoker force a code-loading environment
+variable into a command they may run as another account, turning that command into
+arbitrary code execution as that account. Two families:
+
+1. **Loader variables** `LD_PRELOAD` and `LD_LIBRARY_PATH` (`loaderVars`). These
+   subvert *any* dynamically linked program, so they are reported whenever the
+   route exists, regardless of the command.
+2. **Interpreter variables** that redirect where an interpreter or a
+   non-interactive shell loads code from (`envvars.go`): `PYTHONPATH`, `PERL5LIB`,
+   `PERLLIB`, `RUBYLIB`, `RUBYOPT`, `NODE_OPTIONS`, `BASH_ENV`. Each matters only
+   when the permitted command actually runs the matching interpreter, so a finding
+   is emitted **only when that consumer is confirmed** (see "Interpreter
+   variables" below). This is the Admirer / Meta / PEN-200 archetype.
 
 **Inputs**: identical to T-01 — `/etc/sudoers` plus the valid files in `/etc/sudoers.d`,
 falling back to `sudo -n -l` when none can be read. The same host filter and the same
@@ -48,6 +58,43 @@ Scoping (`flagForUser`) is per invoking user, for both `env_keep` and `setenv`:
 after them on the line, a later `NOSETENV:` turns it off, and concatenated tags
 (`SETENV:NOPASSWD:`) are peeled one at a time.
 
+### Interpreter variables (`envvars.go`)
+
+`interpVarFindings` runs alongside the loader-variable pass, for the same rules and
+actors. For each command a rule grants and each interpreter variable, a variable is
+**available** to the invoker when `env_keep` preserves it for that user
+(`policy.InterpKept` / `InterpScopes`, resolved by `envKeptForUser` with the same
+scope precedence as the loader case), when a global/scoped `Defaults setenv`
+applies, or when the command carries a `SETENV:` tag.
+
+An available variable is reported only when the command is a **confirmed consumer**
+of its interpreter (`commandInterpreters`):
+
+- the program is the interpreter itself — `python`/`pythonX[.Y]`, `perl`, `ruby`,
+  `node`/`nodejs`, or `bash` with a script/`-c` argument (a bare interactive
+  `bash` does not read `BASH_ENV`);
+- the program is a script with a canonical extension (`.py`/`.pl`/`.rb`/`.js`),
+  confirmed or corrected by its shebang when readable;
+- the program is a readable shell script whose body invokes the interpreter at a
+  command position (comment-stripped) — the child inherits the preserved variable
+  (the Admirer wrapper-runs-python case); or a `/bin/bash` script, which reads
+  `BASH_ENV`;
+- the command is `ALL` (the attacker can run any interpreter).
+
+When the command is an **existing file the scanner cannot read** (so neither
+confirmed nor ruled out) and a variable is available, one `LOW` "unconfirmed"
+finding is emitted instead. When the command is readable and runs no matching
+interpreter, nothing is reported — this is the zero-false-positive guard: e.g.
+`env_keep += PYTHONPATH` with a rule for `/usr/bin/find` is **not** a finding.
+
+The exploit command (`interpExploit`) is variable-specific: a planted module for
+`PYTHONPATH`/`PERL5LIB`/`RUBYLIB`, `RUBYOPT=-r`/`NODE_OPTIONS=--require` for those,
+and a `BASH_ENV` file for a bash script. Version note (VM-verified on sudo 1.8.16
+and 1.9.17p2): `env_keep` preserves every interpreter variable across sudo by both
+the exported-environment and the command-line route; unlike `LD_PRELOAD` (which the
+loader strips from setuid sudo's own environment, leaving only the command-line
+route), the interpreter variables survive the simpler `export VAR=…; sudo script`.
+
 Actor and victim resolution is shared with T-01: `victims(rule)` (run-as list, empty
 means root, `ALL` means root, `(:group)` gives nothing) and `actors(t, []string{u},
 victim)`. One finding per actor and victim pair; `dedupeAndSort` removes duplicates and
@@ -85,9 +132,22 @@ finding with an actor and no capabilities applies:
 - **Group-only run-as `(:group)`** — `victims` returns nil.
 - **Rules scoped to another host** — dropped by `hostApplies` during `Parse`.
 - **Ignored drop-ins** — `/etc/sudoers.d` names containing `.` or ending in `~`.
+- **An interpreter variable with no confirmed consumer.** `env_keep += PYTHONPATH`
+  (etc.) with a rule whose command does not run the matching interpreter — e.g.
+  `/usr/bin/find`, `/bin/cat`, a readable script with no interpreter call — produces
+  nothing. The variable is harmless unless something consumes it.
+- **`HOME` and `XDG_CONFIG_HOME`.** These are consumed only by specific programs that
+  execute a configuration file under the directory (e.g. a program that sources an
+  init file, or `neofetch` reading `config.conf` under `XDG_CONFIG_HOME` on Meta).
+  Confirming that generically needs per-program knowledge, so reporting them would
+  risk false positives; they are deliberately omitted (`interpEnvVars`). Review a
+  rule that keeps `HOME`/`XDG_CONFIG_HOME` by hand.
+- **`PYTHONSTARTUP`** (read only by an *interactive* interpreter) and **`PYTHONHOME`**
+  (misdirects the whole standard library rather than cleanly loading one module) are
+  likewise omitted.
 
 Note: unlike T-01, T-02 does **not** consider whether the granted command is itself a
-break-out, and noexec is irrelevant here (loading a library is in-process).
+break-out, and noexec is irrelevant here (loading a library or module is in-process).
 
 ## Expected output
 
@@ -109,7 +169,8 @@ Run block:
       severity: CRITICAL
       effect: load a crafted library into such a command and run code as root
       who:    user alice -> root
-      abuse:  printf '#include <stdlib.h>\n__attribute__((constructor)) void x(){setuid(0);system("/bin/sh");}' >/tmp/h.c && gcc -shared -fPIC -o /tmp/hook.so /tmp/h.c; sudo LD_PRELOAD=/tmp/hook.so /usr/bin/id
+      abuse:  remove LD_PRELOAD from env_keep (and any Defaults setenv / SETENV: tag) for this rule, or drop the rule
+      exploit:  printf '#include <stdlib.h>\n__attribute__((constructor)) void x(){setuid(0);system("/bin/sh");}' >/tmp/h.c && gcc -shared -fPIC -o /tmp/hook.so /tmp/h.c; sudo LD_PRELOAD=/tmp/hook.so /usr/bin/id
 ```
 
 Summary line:
@@ -125,7 +186,8 @@ Confirmed findings:
   T-02 /etc/sudoers user alice may run a command as root, and env_keep preserves LD_PRELOAD -> load a crafted library into such a command and run code as root
   T-02 severity: CRITICAL
   T-02 who:     user alice -> root
-  T-02 abuse:   printf '#include <stdlib.h>\n__attribute__((constructor)) void x(){setuid(0);system("/bin/sh");}' >/tmp/h.c && gcc -shared -fPIC -o /tmp/hook.so /tmp/h.c; sudo LD_PRELOAD=/tmp/hook.so /usr/bin/id
+  T-02 abuse:   remove LD_PRELOAD from env_keep (and any Defaults setenv / SETENV: tag) for this rule, or drop the rule
+  T-02 exploit:   printf '#include <stdlib.h>\n__attribute__((constructor)) void x(){setuid(0);system("/bin/sh");}' >/tmp/h.c && gcc -shared -fPIC -o /tmp/hook.so /tmp/h.c; sudo LD_PRELOAD=/tmp/hook.so /usr/bin/id
        see docs/T-02-ld-preload-sudoers.md
 ```
 
@@ -136,7 +198,7 @@ Variants of the same block:
 - `alice ALL=(root) SETENV:NOPASSWD: /usr/bin/id`: the evidence ends `and the command is
   tagged SETENV, letting the caller pass LD_PRELOAD`.
 - A non-root victim, e.g. `(bob)`: severity `HIGH`, `who: user alice -> bob`, and the
-  abuse line uses `sudo -u bob LD_PRELOAD=/tmp/hook.so ...`.
+  exploit line uses `sudo -u bob LD_PRELOAD=/tmp/hook.so ...`.
 
 ### Clean
 
@@ -171,12 +233,16 @@ error  T-02   LD_PRELOAD allowed through sudoers
 
 ## Confirm by hand
 
+The scanner prints this verification as each finding's `confirm:` line: `sudo -n -l` —
+run as the named account it lists the commands that account may run, and as whom.
+
+
 - `sudo -l` and look at the `Matching Defaults entries` block for `env_keep+=LD_PRELOAD`,
   `env_keep+=LD_LIBRARY_PATH` or `setenv`.
 - As root, `grep -R 'env_keep\|setenv\|SETENV' /etc/sudoers /etc/sudoers.d/`, and check
   whether a Defaults line is scoped (`Defaults:<user>`) and whether a later line removes
   the variable again.
-- Confirm the route end to end with the abuse command below.
+- Confirm the route end to end with the exploit command below.
 
 ## Exploit
 
@@ -210,6 +276,18 @@ For a non-root run-as target the sudo call becomes `sudo -u <victim> LD_PRELOAD=
   on that route.
 - **`LD_AUDIT` and other loader variables are not modelled** — only `LD_PRELOAD` and
   `LD_LIBRARY_PATH` (`loaderVars`).
+- **Interpreter-consumer detection is static.** A wrapper that runs the interpreter
+  only through an indirection the scanner cannot follow (a variable holding the
+  interpreter name, a command substitution) is not confirmed; a readable script that
+  *does* name the interpreter at a command position is. An unreadable command yields
+  a `LOW` unconfirmed finding, never a confirmed one.
+- **`BASH_ENV` on `/bin/sh`.** Only a `bash` shebang (or the `bash` program with a
+  script) is treated as a `BASH_ENV` consumer; a `/bin/sh` shebang is not assumed to
+  be bash (it is dash on Debian/Ubuntu), so a `BASH_ENV` route through `sh` is not
+  reported.
+- **The example command names a placeholder module** for `PYTHONPATH`/`PERL5LIB`/
+  `RUBYLIB` (`<module-the-script-imports>`); the exact name depends on what the
+  target script imports.
 - **`env_check`, `env_delete` and `secure_path` are ignored**, as is sudo's built-in
   refusal to honour `LD_PRELOAD` for a setuid target in some builds.
 - **A `SETENV:` tag is credited to the whole rule**: if any command on the rule carries
@@ -241,5 +319,19 @@ For a non-root run-as target the sudo call becomes `sudo -u <victim> LD_PRELOAD=
 - `TestSetenvOffByNegationStaysClean`: `Defaults !setenv` is clean.
 - `TestEnvResetOffAloneNotExploitable`: `Defaults !env_reset` alone is clean.
 - `TestPreloadSkipsAdminUser`: `env_keep += LD_PRELOAD` with a rule for `alice` (in `sudo`) is clean.
+
+Interpreter-variable tests (`envvars_test.go`, call `scanPreload`):
+
+- `TestInterpPythonpathEnvKeepPythonCommand`: `env_keep += PYTHONPATH` over a python command is reported.
+- `TestInterpPythonpathNonPythonCommandNotReported`: the same keep over `find` is not reported (consumer gating).
+- `TestInterpPythonpathWrapperScript`: a readable `.sh` wrapper that runs python is reported (Admirer).
+- `TestInterpWrapperCommentMentionNotReported`: a python mention in a comment is not a consumer.
+- `TestInterpSetenvTagPython`: a `SETENV:` tag plus a python command reports PYTHONPATH.
+- `TestInterpBashEnvBashScript` / `TestInterpBashEnvBareBashNotReported`: `BASH_ENV` fires for a bash script, not a bare interactive `bash`.
+- `TestInterpPerl5libPerl`, `TestInterpRubyoptRuby`, `TestInterpNodeOptionsNode`: the other interpreters.
+- `TestInterpScriptByExtensionShebang`: a python script named by path is confirmed via its shebang.
+- `TestInterpScopedEnvKeepOwnUser` / `TestInterpScopedEnvKeepOtherUserNotReported`: `Defaults:svc env_keep` scoping.
+- `TestInterpEnvKeepMinusNotReported`: `env_keep -= PYTHONPATH` is clean.
+- `TestInterpAdminUserNotReported`: an admin-group user is not reported.
 
 The remaining tests in the file belong to T-01.

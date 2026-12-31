@@ -108,6 +108,16 @@ var userStores = []userStoreSpec{
 			return "", false
 		},
 	},
+	// Developer / build / package credential files. Like the stores above, each is
+	// expected to be private to its owner and is reported only when another local
+	// account can read it (readersOtherThan). These hold directly-usable registry
+	// tokens or repository passwords.
+	{relPath: ".npmrc", label: "npm registry auth token", detect: detectNpmrc},
+	{relPath: ".pypirc", label: "PyPI upload password", detect: detectPypirc},
+	{relPath: ".gem/credentials", label: "RubyGems API key", detect: detectGemCredentials},
+	{relPath: ".bundle/config", label: "Bundler inline repository credential", detect: detectBundleConfig},
+	{relPath: ".m2/settings.xml", label: "Maven server password", detect: detectMavenSettings},
+	{relPath: ".gradle/gradle.properties", label: "Gradle property credential", detect: detectGradleProps},
 }
 
 func detectPgpass(content string) (string, bool) {
@@ -147,7 +157,8 @@ func scanStores(t probe.Target, homes []accountHome) []probe.Finding {
 						Actor:    readers,
 						Gains:    "network share / AD account credentials (" + fields[0] + ")",
 						Effect:   "read cleartext SMB/CIFS mount password directly from /etc/fstab",
-						Command:  "move username/password to a 0600 root:root file and reference credentials=/etc/samba/creds in /etc/fstab   # defender fix",
+						Command:  "move username/password to a 0600 root:root file and reference credentials=/etc/samba/creds in /etc/fstab, then rotate it",
+						Exploit:  "grep -niE 'username|password|domain' /etc/fstab   # prints the cleartext share credential, usable against " + fields[0],
 						Sev:      probe.SevHigh,
 					})
 					break
@@ -166,7 +177,8 @@ func scanStores(t probe.Target, homes []accountHome) []probe.Finding {
 					Actor:    readers,
 					Gains:    "MySQL database admin (debian-sys-maint)",
 					Effect:   "authenticate as local MySQL administrative user",
-					Command:  "chown root:root /etc/mysql/debian.cnf && chmod 600 /etc/mysql/debian.cnf   # defender fix",
+					Command:  "chown root:root /etc/mysql/debian.cnf && chmod 600 /etc/mysql/debian.cnf, then rotate the password",
+					Exploit:  "mysql --defaults-file=/etc/mysql/debian.cnf -e 'SELECT current_user()'   # logs in as the debian-sys-maint admin; full database control, and FILE/UDF code execution",
 					Sev:      probe.SevHigh,
 				})
 			}
@@ -206,7 +218,8 @@ func scanStores(t probe.Target, homes []accountHome) []probe.Finding {
 				Actor:    readers,
 				Gains:    owner + " (" + spec.label + ")",
 				Effect:   "steal cleartext credentials from an over-permissive credential store",
-				Command:  fmt.Sprintf("chmod 600 %s && chown %s:%s %s   # defender fix, plus rotate exposed credential", full, owner, owner, full),
+				Command:  fmt.Sprintf("chmod 600 %s && chown %s:%s %s, then rotate the exposed credential", full, owner, owner, full),
+				Exploit:  fmt.Sprintf("cat %s   # dumps the cleartext %s", probe.ShellQuote(full), spec.label),
 				Sev:      sev,
 			})
 		}
@@ -241,13 +254,28 @@ func scanAppConfigs(t probe.Target) []probe.Finding {
 		}
 	}
 
-	// 2. Over-permissive .env, .git/config, and terraform.tfstate files in /opt, /srv, /var/www.
-	for _, dir := range []string{"/opt", "/srv", "/var/www"} {
-		walkAppSecrets(t, dir, 0, 3, &findings)
+	// 2. Over-permissive .env, .git/config, terraform.tfstate, and web/CMS/app config
+	//    files in the usual webroots. Home public_html/public_www are included because
+	//    user-served webroots (Traverxec) hold the same credential-bearing configs.
+	roots := []string{"/opt", "/srv", "/var/www", "/usr/share/nginx"}
+	for _, e := range t.Entries("/home") {
+		if e.IsDir() {
+			roots = append(roots,
+				path.Join("/home", e.Name(), "public_html"),
+				path.Join("/home", e.Name(), "public_www"))
+		}
+	}
+	for _, dir := range roots {
+		walkAppSecrets(t, dir, 0, maxWebWalkDepth, &findings)
 	}
 
 	return findings
 }
+
+// maxWebWalkDepth bounds the webroot walk. CMS layouts place credential files a few
+// levels down (e.g. Bludit bl-content/databases/users.php), so it is deeper than the
+// old depth-3 .env scan, while node_modules/vendor/.venv are still skipped.
+const maxWebWalkDepth = 6
 
 func inspectSystemdEnvSecret(t probe.Target, unitPath string) (probe.Finding, bool) {
 	content, perm, ok := readBounded(t, unitPath, maxConfigBytes)
@@ -275,14 +303,15 @@ func inspectSystemdEnvSecret(t probe.Target, unitPath string) (probe.Finding, bo
 			}
 			key := strings.TrimSpace(pair[:eq])
 			val := strings.TrimSpace(pair[eq+1:])
-			if isSecretVarName(key) && !isPlaceholder(val) {
+			if isSecretPair(key, val) {
 				return probe.Finding{
 					Path:     unitPath,
 					Evidence: fmt.Sprintf("is readable by %s (%s %s) and embeds inline Environment=%s=%s", readers, perm.ModeString(), perm.OwnerString(), key, val),
 					Actor:    readers,
 					Gains:    "service secret (" + key + ")",
 					Effect:   "read inline service secret from a world-readable systemd unit via 'systemctl cat'",
-					Command:  fmt.Sprintf("move %s into a 0600 EnvironmentFile=/etc/default/<svc> (or systemd LoadCredential=) and remove inline Environment= from %s   # defender fix", key, unitPath),
+					Command:  fmt.Sprintf("move %s into a 0600 EnvironmentFile=/etc/default/<svc> (or systemd LoadCredential=) and remove inline Environment= from %s, then rotate it", key, unitPath),
+					Exploit:  fmt.Sprintf("grep -nE '^Environment=' %s   # prints the inline %s secret", probe.ShellQuote(unitPath), key),
 					Sev:      probe.SevHigh,
 				}, true
 			}
@@ -366,6 +395,8 @@ func walkAppSecrets(t probe.Target, dir string, depth, maxDepth int, findings *[
 			inspectDotEnv(t, full, findings)
 		case low == "terraform.tfstate" || low == "terraform.tfstate.backup":
 			inspectTFState(t, full, findings)
+		default:
+			inspectAppConfig(t, full, path.Base(dir), findings)
 		}
 	}
 }
@@ -413,14 +444,15 @@ func inspectDotEnv(t probe.Target, filePath string, findings *[]probe.Finding) {
 		if idx := strings.Index(val, " #"); idx != -1 {
 			val = val[:idx]
 		}
-		if isSecretVarName(key) && !isPlaceholder(val) {
+		if isSecretPair(key, val) {
 			*findings = append(*findings, probe.Finding{
 				Path:     filePath,
 				Evidence: fmt.Sprintf("is readable by %s (%s %s) and exposes %s=%s", readers, perm.ModeString(), perm.OwnerString(), key, val),
 				Actor:    readers,
 				Gains:    "application secret (" + key + ")",
 				Effect:   "read database/API credentials from an over-permissive .env file",
-				Command:  fmt.Sprintf("chmod 600 %s   # defender fix: restrict .env to service owner and rotate %s", filePath, key),
+				Command:  fmt.Sprintf("chmod 600 %s to restrict the .env to its service owner, then rotate %s", filePath, key),
+				Exploit:  fmt.Sprintf("cat %s   # prints %s and any other secrets in the .env", probe.ShellQuote(filePath), key),
 				Sev:      probe.SevHigh,
 			})
 			return
@@ -451,7 +483,8 @@ func inspectTFState(t probe.Target, filePath string, findings *[]probe.Finding) 
 		Actor:    readers,
 		Gains:    "cloud / database infrastructure credentials",
 		Effect:   "extract plaintext cloud and database credentials from local Terraform state",
-		Command:  fmt.Sprintf("chmod 600 %s   # defender fix: move state to encrypted remote backend and rotate secrets", filePath),
+		Command:  fmt.Sprintf("move %s to an encrypted remote backend (restrict it 0600 meanwhile) and rotate the secrets", filePath),
+		Exploit:  fmt.Sprintf("grep -iaoE '(password|secret|access_key|token)\"?[: ]+\"?[^\",]+' %s   # prints the plaintext cloud/database secrets", probe.ShellQuote(filePath)),
 		Sev:      probe.SevHigh,
 	})
 }
@@ -479,7 +512,8 @@ func inspectGitConfig(t probe.Target, cfgPath string, findings *[]probe.Finding)
 		Actor:    readers,
 		Gains:    "Git repository access token (" + m[1] + "@" + m[3] + ")",
 		Effect:   "steal embedded Git personal access token or password from repository config",
-		Command:  fmt.Sprintf("chmod 600 %s && git -C %s remote set-url origin https://%s/...   # defender fix, plus revoke token", cfgPath, path.Dir(path.Dir(cfgPath)), m[3]),
+		Command:  fmt.Sprintf("remove the credential from %s (use a credential helper), restrict it 0600, and revoke the token", cfgPath),
+		Exploit:  fmt.Sprintf("git -C %s ls-remote origin   # authenticates to %s with the embedded token", probe.ShellQuote(path.Dir(path.Dir(cfgPath))), m[3]),
 		Sev:      probe.SevHigh,
 	})
 }

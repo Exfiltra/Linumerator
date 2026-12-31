@@ -1,12 +1,11 @@
-// Package sysconfig implements check T-21: system security configuration.
+// Package sysconfig implements check T-19: system security configuration.
 //
 // It merges three posture surfaces that were previously separate checks:
 //
 //   - Kernel sysctls (/proc/sys): fs.protected_symlinks and fs.protected_hardlinks
 //     (link tricks in shared sticky directories such as /tmp that redirect a root
 //     process's reads or writes), fs.suid_dumpable=1 (setuid processes dump memory
-//     to a file the user can read), and kernel.randomize_va_space (ASLR; the former
-//     check T-14).
+//     to a file the user can read), and kernel.randomize_va_space (ASLR).
 //   - Mandatory Access Control: whether SELinux or AppArmor is enforcing.
 //   - /etc/login.defs: a default UMASK that leaves new files world-writable.
 //
@@ -14,11 +13,8 @@
 // line) with an explicit severity. Settings that only reduce kernel attack
 // surface, need root or a console, or are covered by another check (ptrace_scope
 // by T-03) are deliberately not reported; mount options and the /proc hidepid
-// option were dropped and the real command-line-credential risk moved to T-18.
-// See docs/T-21-system-security-configuration.md.
-//
-// T-14 (ASLR) and T-22 (mount/MAC/login.defs) were folded into this check; their
-// IDs are retired and not reused.
+// option were dropped and the real command-line-credential risk moved to T-17.
+// See docs/T-19-system-security-configuration.md.
 package sysconfig
 
 import (
@@ -72,7 +68,10 @@ func postureFinding(path, evidence, effect, command string, sev probe.Severity) 
 		Evidence: evidence,
 		Effect:   effect,
 		Command:  command,
-		Sev:      sev,
+		// The precondition is the setting's value, not the mode of the /proc or
+		// /etc file, so read it rather than the default `namei -l`.
+		Confirm: "cat " + probe.ShellQuote(path),
+		Sev:     sev,
 	}
 }
 

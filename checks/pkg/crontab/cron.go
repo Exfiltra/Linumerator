@@ -19,7 +19,10 @@
 package crontab
 
 import (
+	"io"
+	"os"
 	"path"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -104,7 +107,7 @@ func systemCrontab(t probe.Target, file string) []probe.Finding {
 
 	var findings []probe.Finding
 	if f, writable := t.Writable(perm, "add a cron job that runs as root"); writable {
-		f.Command = "echo '* * * * * root cp /bin/bash /tmp/rb; chmod +s /tmp/rb' >> " + file
+		f.Exploit = "echo '* * * * * root cp /bin/bash /tmp/rb; chmod +s /tmp/rb' >> " + file
 		findings = append(findings, f)
 	}
 
@@ -173,7 +176,7 @@ func runPartsScripts(t probe.Target) []probe.Finding {
 				continue
 			}
 			if f, writable := t.Writable(perm, "runs as root on a schedule via run-parts"); writable {
-				f.Command = "echo 'cp /bin/bash /tmp/rb; chmod +s /tmp/rb' >> " + script
+				f.Exploit = "echo 'cp /bin/bash /tmp/rb; chmod +s /tmp/rb' >> " + script
 				findings = append(findings, f)
 			}
 		}
@@ -277,7 +280,7 @@ func jobFindings(t probe.Target, source string, j job) []probe.Finding {
 		}
 		effect := "is run by a cron job as " + j.user + " (" + source + ")"
 		if f, writable := t.WritableFor(perm, j.user, effect); writable {
-			f.Command = "echo 'cp /bin/bash /tmp/rb; chmod +s /tmp/rb' >> " + token + "   # runs as " + j.user
+			f.Exploit = "echo 'cp /bin/bash /tmp/rb; chmod +s /tmp/rb' >> " + token + "   # runs as " + j.user
 			findings = append(findings, f)
 			continue // the file itself is writable; a parent-dir finding would be redundant
 		}
@@ -291,8 +294,180 @@ func jobFindings(t probe.Target, source string, j job) []probe.Finding {
 	if f, ok := wildcardFinding(t, source, j); ok {
 		findings = append(findings, f)
 	}
+	findings = append(findings, pythonFindings(t, source, j)...)
+	findings = append(findings, execConsumerFindings(t, source, j)...)
 	findings = append(findings, nestedFindings(t, source, j)...)
 	return findings
+}
+
+// pythonFindings reports interpreter library-path escalations for a job that runs a
+// Python script — either directly via a python* command (including relative script
+// paths resolved against a leading cd) or via an executable script whose #! shebang
+// invokes CPython: a writable stdlib module it loads, a writable .pth file, or a
+// writable sys.path directory (probe.PythonHijackFindings). FriendZone, Symfonos 3.
+func pythonFindings(t probe.Target, source string, j job) []probe.Finding {
+	home := homeOf(t, j.user)
+	cwd := home
+	var out []probe.Finding
+	ctx := "run by a cron job as " + j.user + " (" + source + ")"
+	for _, seg := range splitCommands(j.cmd) {
+		if dir, ok := cdTarget(seg, home, cwd); ok {
+			cwd = dir
+			continue
+		}
+		words := stripWrappers(stripRedirects(trimTokens(strings.Fields(seg))))
+		if len(words) == 0 {
+			continue
+		}
+		if isPythonName(words[0]) {
+			out = append(out, t.PythonHijackFindings(words[0], pythonScriptArg(words[1:], cwd), j.user, ctx)...)
+			continue
+		}
+		resolved := resolveDir(cwd, words[0])
+		if isVirtualPath(resolved) {
+			continue
+		}
+		if interp := pythonShebang(t, resolved); interp != "" {
+			out = append(out, t.PythonHijackFindings(interp, resolved, j.user, ctx)...)
+		}
+	}
+	return out
+}
+
+// isPythonName reports whether s (a path or bare command name) names CPython.
+func isPythonName(s string) bool {
+	base := strings.TrimPrefix(path.Base(s), "-")
+	return base == "python" || strings.HasPrefix(base, "python2") || strings.HasPrefix(base, "python3")
+}
+
+// pythonScriptArg returns the first script-file operand passed to a Python
+// interpreter, resolved against cwd, or "" when inline code (-c), a module (-m),
+// stdin (-), or no script operand is given.
+func pythonScriptArg(operands []string, cwd string) string {
+	for i := 0; i < len(operands); i++ {
+		tok := operands[i]
+		if tok == "--" {
+			if i+1 < len(operands) && operands[i+1] != "-" && !isVirtualPath(operands[i+1]) {
+				return resolveDir(cwd, operands[i+1])
+			}
+			return ""
+		}
+		if tok == "-" {
+			return "" // read script from stdin
+		}
+		if tok == "-c" || tok == "-m" {
+			return "" // inline code or module: no script file
+		}
+		if tok == "-W" || tok == "-X" || tok == "-Q" || tok == "--check-hash-based-pycs" {
+			i++ // skip value-taking interpreter option argument
+			continue
+		}
+		if strings.HasPrefix(tok, "--") {
+			continue
+		}
+		if strings.HasPrefix(tok, "-") && len(tok) > 1 {
+			for j := 1; j < len(tok); j++ {
+				switch tok[j] {
+				case 'c', 'm':
+					return ""
+				case 'W', 'X', 'Q':
+					if j == len(tok)-1 {
+						i++ // trailing value-taking option consumes next token
+					}
+					j = len(tok) // rest of token is option value, not flags
+				}
+			}
+			continue
+		}
+		if isVirtualPath(tok) {
+			return ""
+		}
+		return resolveDir(cwd, tok)
+	}
+	return ""
+}
+
+// pythonShebang reads at most the first 256 bytes of file and returns the CPython
+// interpreter named in its #! line (directly or via env), or "" otherwise.
+func pythonShebang(t probe.Target, file string) string {
+	if _, ok, _ := t.StatFile(file); !ok {
+		return ""
+	}
+	f, err := os.Open(t.Path(file))
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	var buf [256]byte
+	n, err := f.Read(buf[:])
+	if n == 0 || (err != nil && err != io.EOF) {
+		return ""
+	}
+	line := string(buf[:n])
+	if nl := strings.IndexByte(line, '\n'); nl >= 0 {
+		line = line[:nl]
+	}
+	line = strings.TrimSpace(line)
+	if !strings.HasPrefix(line, "#!") {
+		return ""
+	}
+	fields := strings.Fields(strings.TrimSpace(line[2:]))
+	if len(fields) == 0 {
+		return ""
+	}
+	prog := fields[0]
+	if isPythonName(prog) {
+		return prog
+	}
+	if path.Base(prog) != "env" {
+		return ""
+	}
+	for i := 1; i < len(fields); i++ {
+		tok := fields[i]
+		if tok == "--" {
+			if i+1 < len(fields) && isPythonName(fields[i+1]) {
+				return fields[i+1]
+			}
+			return ""
+		}
+		if tok == "-u" || tok == "-C" || tok == "-P" || tok == "--unset" || tok == "--chdir" {
+			i++
+			continue
+		}
+		if strings.HasPrefix(tok, "-") || isAssignment(tok) {
+			continue
+		}
+		if isPythonName(tok) {
+			return tok
+		}
+		return ""
+	}
+	return ""
+}
+
+// execConsumerFindings walks the job's command segments (tracking a leading `cd`)
+// and reports two cron supply-chain escalations: a root `git pull`/`fetch` in a repo
+// whose .git the actor can tamper with (git hooks / config run attacker code), and an
+// allowlisted program that EXECUTES the content of files matched by a glob or read
+// from a directory the actor can create files in (gnuplot, run-parts, ansible-playbook,
+// a shell). Topology (gnuplot *.plt), Inject (ansible dir), Hunit (git pull).
+func execConsumerFindings(t probe.Target, source string, j job) []probe.Finding {
+	home := homeOf(t, j.user)
+	cwd := home
+	var out []probe.Finding
+	for _, seg := range splitCommands(j.cmd) {
+		if dir, ok := cdTarget(seg, home, cwd); ok {
+			cwd = dir
+			continue
+		}
+		words := stripWrappers(stripRedirects(trimTokens(strings.Fields(seg))))
+		if len(words) == 0 {
+			continue
+		}
+		out = append(out, gitPullFindings(t, source, j, words, cwd)...)
+		out = append(out, globConsumerFindings(t, source, j, words, cwd)...)
+	}
+	return out
 }
 
 // maxNestedLines bounds how much of a followed script T-07 parses (one hop).
@@ -429,11 +604,11 @@ func dirReplaceable(t probe.Target, source, target string, j job) (probe.Finding
 	if !ok {
 		return probe.Finding{}, false
 	}
-	f.Command = "mv " + target + " " + target + ".orig; printf '#!/bin/sh\\ncp /bin/bash /tmp/rb; chmod +s /tmp/rb\\n' > " + target + "; chmod +x " + target + "   # runs as " + j.user
+	f.Exploit = "mv " + target + " " + target + ".orig; printf '#!/bin/sh\\ncp /bin/bash /tmp/rb; chmod +s /tmp/rb\\n' > " + target + "; chmod +x " + target + "   # runs as " + j.user
 	return f, true
 }
 
-// systemPathDirs are the default command-search directories already audited by T-16
+// systemPathDirs are the default command-search directories already audited by T-15
 // (pkg/pathdirs). A writable one of these is reported there, so pathHijackFindings
 // skips them to avoid cross-check duplication and reports only the extra directories
 // a crontab's own PATH= introduces.
@@ -454,10 +629,10 @@ var shellBuiltins = map[string]bool{
 // directory. cron runs the job via the shell, which searches PATH in order, so a
 // writable directory lets an attacker plant the named command and have cron run it
 // as the job's user. Only directories the crontab's own PATH= adds are reported;
-// the default search path is T-16's responsibility.
+// the default search path is T-15's responsibility.
 func pathHijackFindings(t probe.Target, source string, j job) []probe.Finding {
 	if j.envPath == "" {
-		return nil // no custom PATH: a relative command resolves on the default path (T-16)
+		return nil // no custom PATH: a relative command resolves on the default path (T-15)
 	}
 	cmd := firstToken(j.cmd)
 	if cmd == "" || strings.ContainsAny(cmd, "/=") || shellBuiltins[cmd] || !plausibleCommandName(cmd) {
@@ -471,7 +646,7 @@ func pathHijackFindings(t probe.Target, source string, j job) []probe.Finding {
 	seen := map[string]bool{}
 	for _, dir := range strings.Split(j.envPath, ":") {
 		if !strings.HasPrefix(dir, "/") || systemPathDirs[dir] || seen[dir] {
-			continue // relative PATH entry, a T-16 dir, or already reported
+			continue // relative PATH entry, a T-15 dir, or already reported
 		}
 		seen[dir] = true
 		dperm, err := t.Stat(dir)
@@ -488,7 +663,9 @@ func pathHijackFindings(t probe.Target, source string, j job) []probe.Finding {
 			Actor:    scope,
 			Gains:    j.user,
 			Effect:   "plant '" + cmd + "' in " + dir + " so cron resolves and runs it as " + j.user,
-			Command:  "printf '#!/bin/sh\\ncp /bin/bash /tmp/rb; chmod +s /tmp/rb\\n' > " + dir + "/" + cmd + "; chmod +x " + dir + "/" + cmd + "   # runs as " + j.user,
+			Command:  "remove non-root write access to " + dir + " (chown root, chmod go-w)",
+			Confirm:  "namei -l " + probe.ShellQuote(dir) + "   # the writable PATH directory cron resolves '" + cmd + "' in",
+			Exploit:  "printf '#!/bin/sh\\ncp /bin/bash /tmp/rb; chmod +s /tmp/rb\\n' > " + dir + "/" + cmd + "; chmod +x " + dir + "/" + cmd + "   # runs as " + j.user,
 		})
 	}
 	return findings
@@ -550,16 +727,20 @@ func wildcardFinding(t probe.Target, source string, j job) (probe.Finding, bool)
 		}
 
 		cmd := "touch -- ./--checkpoint=1 './--checkpoint-action=exec=sh pwn.sh'; echo 'cp /bin/bash /tmp/rb; chmod +s /tmp/rb' > pwn.sh   # in " + cwd + "; runs as " + j.user
+		effect := "craft filenames that " + tool + " reads as options (argument injection) -> run a command as " + j.user
 		if tool != "tar" {
-			cmd = "create files named like '" + wildcardTools[tool] + "' in " + cwd + " so " + tool + " reads them as options; runs as " + j.user
+			cmd = ""
+			effect = "craft filenames (e.g. '" + wildcardTools[tool] + "') in " + cwd + " that " + tool + " reads as options (argument injection) -> run a command as " + j.user
 		}
 		return probe.Finding{
 			Path:     source,
 			Evidence: "cron job as " + j.user + " runs '" + tool + "' over an unquoted leading wildcard in " + cwd + " (writable by " + scope + ", " + dperm.ModeString() + " " + dperm.OwnerString() + "): " + j.cmd,
 			Actor:    scope,
 			Gains:    j.user,
-			Effect:   "craft filenames that " + tool + " reads as options (argument injection) -> run a command as " + j.user,
-			Command:  cmd,
+			Effect:   effect,
+			Command:  "pin paths and end option parsing in the cron command (e.g. tar ... -- ./*), or remove non-root write access to " + cwd,
+			Confirm:  "namei -l " + probe.ShellQuote(cwd) + "   # the writable dir the wildcard expands in",
+			Exploit:  cmd,
 			Sev:      probe.SevHigh,
 		}, true
 	}
@@ -637,6 +818,369 @@ func firstValueCharIsUnquotedGlob(token string) bool {
 		}
 	}
 	return false
+}
+
+// --- git supply chain (Hunit) ---
+
+// gitHookSubcmds are git subcommands that run repository hooks the actor can plant:
+// pull/merge run post-merge, checkout runs post-checkout, rebase runs post-rewrite,
+// clone runs post-checkout. fetch runs only the reference-transaction hook, and only
+// on git >= 2.28 when the fetch updates refs (VM-verified on git 2.52: a root `git
+// fetch` ran a planted reference-transaction hook as uid 0); see gitFetchHook.
+// A writable config is a path for every subcommand (core.hooksPath / core.fsmonitor).
+var gitHookSubcmds = map[string]bool{
+	"pull": true, "merge": true, "checkout": true, "rebase": true, "clone": true,
+	"fetch": true,
+}
+
+// gitFetchHook is the only hook `git fetch` executes (git >= 2.28, on ref updates).
+const gitFetchHook = "reference-transaction"
+
+// gitFetchHookState reports whether the host git runs the reference-transaction
+// hook (added in git 2.28.0). known=false when `git --version` cannot be read: the
+// fetch finding is then kept but marked unconfirmed.
+func gitFetchHookState(t probe.Target) (runs, known bool) {
+	out, err := t.Command("git", "--version")
+	if err != nil {
+		return false, false
+	}
+	maj, min, _ := parseGitVersion(out)
+	if maj == 0 {
+		return false, false
+	}
+	return maj > 2 || (maj == 2 && min >= 28), true
+}
+
+// gitPullFindings reports a cron git invocation whose repository the actor can
+// subvert: a writable hook (or hooks directory) that a hook-running subcommand
+// executes, or a writable .git/config whose core.hooksPath / core.fsmonitor runs an
+// attacker command on the next git operation. Verified on git 2.7.4: a root `git
+// pull` ran a writable .git/hooks/post-merge as uid 0.
+func gitPullFindings(t probe.Target, source string, j job, words []string, cwd string) []probe.Finding {
+	if path.Base(words[0]) != "git" {
+		return nil
+	}
+	sub, repo := gitSubAndRepo(words[1:], cwd)
+	if sub == "" {
+		return nil
+	}
+	gitdir := repo + "/.git"
+	if perm, err := t.Stat(gitdir); err != nil || !perm.IsDir {
+		// A bare repo names .git itself; otherwise there is no repo to subvert here.
+		if perm, err := t.Stat(repo + "/HEAD"); err == nil && !perm.IsDir {
+			gitdir = repo
+		} else {
+			return nil
+		}
+	}
+
+	// safe.directory gate (CVE-2022-24765, git >= 2.35.2): modern git refuses to run
+	// in a repository whose .git is owned by someone other than the user running it,
+	// so the hooks never fire. When .git is owned by root or the victim there is no
+	// such refusal and the finding holds on every git version; otherwise it depends on
+	// the git version, and on a modern or unreadable git it is reported LOW unconfirmed.
+	gp, _ := t.Stat(gitdir)
+	ownerSafe := gp.Owner == "root" || gp.Owner == j.user
+	unconfirmed := !ownerSafe && gitRefusesDubiousOwnership(t)
+	note := func(f probe.Finding) probe.Finding {
+		if unconfirmed {
+			f.Sev = probe.SevLow
+			f.Evidence += " (unconfirmed: git safe.directory may refuse this repo's ownership on this git version)"
+		}
+		return f
+	}
+
+	var out []probe.Finding
+	cfg := gitdir + "/config"
+	if perm, isFile, _ := t.StatFile(cfg); isFile {
+		if f, w := t.WritableFor(perm, j.user, "is the git config of a repo where "+ctxGit(j, source, sub)+"; set core.hooksPath or core.fsmonitor to run a command as "+j.user); w {
+			f.Exploit = "git config -f " + cfg + " core.fsmonitor 'cp /bin/bash /tmp/rb; chmod +s /tmp/rb'   # runs as " + j.user + " on the next git operation"
+			out = append(out, note(f))
+		}
+	}
+
+	// fetch runs only reference-transaction, and only on git >= 2.28. On an older
+	// git there is no hook path; on an unreadable version keep the finding but mark
+	// it unconfirmed with the version requirement.
+	hookRuns := gitHookSubcmds[sub]
+	plantName := map[string]string{"checkout": "post-checkout", "clone": "post-checkout", "rebase": "post-rewrite"}[sub]
+	if plantName == "" {
+		plantName = "post-merge"
+	}
+	fetchNote := func(f probe.Finding) probe.Finding { return f }
+	if sub == "fetch" {
+		plantName = gitFetchHook
+		runs, known := gitFetchHookState(t)
+		switch {
+		case known && !runs:
+			hookRuns = false
+		case known:
+			fetchNote = func(f probe.Finding) probe.Finding {
+				f.Evidence += " (git fetch runs the " + gitFetchHook + " hook on ref updates; host git >= 2.28)"
+				return f
+			}
+		default:
+			fetchNote = func(f probe.Finding) probe.Finding {
+				f.Sev = probe.SevLow
+				f.Evidence += " (unconfirmed: git fetch runs the " + gitFetchHook + " hook only on git >= 2.28; host git version unreadable)"
+				return f
+			}
+		}
+	}
+	if hookRuns {
+		hooksDir := gitdir + "/hooks"
+		reported := false
+		for _, e := range t.Entries(hooksDir) {
+			if e.IsDir() || strings.HasSuffix(e.Name(), ".sample") {
+				continue // .sample hooks are not executed by git
+			}
+			if sub == "fetch" && e.Name() != gitFetchHook {
+				continue // fetch executes no other hook
+			}
+			hp := path.Join(hooksDir, e.Name())
+			perm, isFile, _ := t.StatFile(hp)
+			if !isFile || perm.Mode&0o111 == 0 {
+				// git runs a hook only when it is executable. A writable but
+				// non-executable hook is inert: the actor can rewrite its contents
+				// but cannot set the execute bit on a file it does not own (VM-
+				// verified). The writable-hooks-directory branch below covers planting
+				// a NEW executable hook, which the actor does own.
+				continue
+			}
+			if f, w := t.WritableFor(perm, j.user, "is a git hook run when "+ctxGit(j, source, sub)+"; it executes as "+j.user); w {
+				f.Exploit = "echo 'cp /bin/bash /tmp/rb; chmod +s /tmp/rb' >> " + hp + "   # runs as " + j.user + " on the next git " + sub
+				out = append(out, fetchNote(note(f)))
+				reported = true
+			}
+		}
+		if !reported {
+			if f, w := t.CanCreateIn(hooksDir, j.user, "is the git hooks directory of a repo where "+ctxGit(j, source, sub)+"; a planted hook runs as "+j.user); w {
+				f.Exploit = "printf '#!/bin/sh\\ncp /bin/bash /tmp/rb; chmod +s /tmp/rb\\n' > " + hooksDir + "/" + plantName + "; chmod +x " + hooksDir + "/" + plantName + "   # runs as " + j.user + " on the next git " + sub
+				out = append(out, fetchNote(note(f)))
+			}
+		}
+	}
+	return out
+}
+
+func ctxGit(j job, source, sub string) string {
+	return "a cron job as " + j.user + " runs 'git " + sub + "' (" + source + ")"
+}
+
+// gitSubAndRepo returns the git subcommand and the repository working directory,
+// honouring -C <dir> and --git-dir=<dir>; the repo defaults to the job's working dir.
+func gitSubAndRepo(args []string, cwd string) (sub, repo string) {
+	repo = cwd
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "-C" && i+1 < len(args):
+			i++
+			repo = resolveDir(repo, args[i])
+		case strings.HasPrefix(a, "--git-dir="):
+			repo = resolveDir(repo, strings.TrimSuffix(strings.TrimPrefix(a, "--git-dir="), "/.git"))
+		case a == "-c" && i+1 < len(args):
+			i++ // inline config override; skip its value
+		case strings.HasPrefix(a, "-"):
+			// a global option such as --no-pager
+		default:
+			return a, repo
+		}
+	}
+	return "", repo
+}
+
+func resolveDir(base, dir string) string {
+	if strings.HasPrefix(dir, "/") {
+		return path.Clean(dir)
+	}
+	return path.Join(base, dir)
+}
+
+// gitRefusesDubiousOwnership reports whether the host git enforces the safe.directory
+// ownership check (CVE-2022-24765), mainlined in git 2.35.2. An unreadable version is
+// treated as enforcing, so the finding is kept but marked unconfirmed rather than
+// asserted.
+func gitRefusesDubiousOwnership(t probe.Target) bool {
+	out, err := t.Command("git", "--version")
+	if err != nil {
+		return true
+	}
+	maj, min, pat := parseGitVersion(out)
+	switch {
+	case maj == 0:
+		return true
+	case maj != 2:
+		return maj > 2
+	case min != 35:
+		return min > 35
+	default:
+		return pat >= 2
+	}
+}
+
+var gitVersionRe = regexp.MustCompile(`git version (\d+)\.(\d+)(?:\.(\d+))?`)
+
+func parseGitVersion(s string) (maj, min, pat int) {
+	m := gitVersionRe.FindStringSubmatch(s)
+	if m == nil {
+		return 0, 0, 0
+	}
+	return atoiCron(m[1]), atoiCron(m[2]), atoiCron(m[3])
+}
+
+func atoiCron(s string) int {
+	n := 0
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			break
+		}
+		n = n*10 + int(r-'0')
+	}
+	return n
+}
+
+// --- glob / directory execute-consumers (Topology, Inject) ---
+
+// execConsumers run the CONTENT of the files they are given, so a file the actor
+// plants (matched by a glob, or dropped into a directory they read) is executed as
+// the job's user. gnuplot runs system()/load in a .plt; run-parts runs every script
+// in a directory; ansible-playbook runs a playbook's tasks; a shell runs the matched
+// script. Data-only readers (cat, grep, awk-over-data, tar) are deliberately absent.
+// Verified: run-parts executed a planted script as uid 0.
+var execConsumers = map[string]bool{
+	"gnuplot": true, "run-parts": true, "ansible-playbook": true,
+	"sh": true, "bash": true, "dash": true, "ash": true, "ksh": true, "zsh": true,
+}
+
+// shellPrograms are the POSIX shells in execConsumers. Unlike gnuplot,
+// ansible-playbook, and run-parts, a shell executes only its first positional
+// operand (or an inline -c string / -s stdin, neither of which names script
+// files on disk); subsequent operands are $1..$N data arguments.
+var shellPrograms = map[string]bool{
+	"sh": true, "bash": true, "dash": true, "ash": true, "ksh": true, "zsh": true,
+}
+
+// shellScriptOperand returns the single script-file operand passed to a shell,
+// or ok=false when -c (inline command string) or -s (stdin) is present or no
+// positional script operand follows the leading options.
+func shellScriptOperand(args []string) (string, bool) {
+	for i := 0; i < len(args); i++ {
+		tok := args[i]
+		if tok == "--" || tok == "-" {
+			if i+1 < len(args) {
+				return args[i+1], true
+			}
+			return "", false
+		}
+		if tok == "-o" || tok == "+o" || tok == "-O" || tok == "+O" || tok == "--rcfile" || tok == "--init-file" {
+			i++ // skip the option's argument
+			continue
+		}
+		if strings.HasPrefix(tok, "--") || strings.HasPrefix(tok, "+") {
+			continue
+		}
+		if strings.HasPrefix(tok, "-") && len(tok) > 1 {
+			for j := 1; j < len(tok); j++ {
+				switch tok[j] {
+				case 'c', 's':
+					return "", false // inline command string or stdin, not a script file
+				case 'o', 'O':
+					if j == len(tok)-1 {
+						i++ // trailing -o/-O consumes the next argument
+					}
+					j = len(tok) // rest of token is the option value, not flags
+				}
+			}
+			continue
+		}
+		return tok, true
+	}
+	return "", false
+}
+
+// globConsumerFindings reports an execConsumer run over a glob or directory whose
+// directory the actor can create files in. Root resolves the glob with DAC override,
+// so even a write-only (-wx) directory is exploitable: the actor needs only create
+// access, which t.Writers (write+search) confirms.
+func globConsumerFindings(t probe.Target, source string, j job, words []string, cwd string) []probe.Finding {
+	prog := path.Base(words[0])
+	if !execConsumers[prog] {
+		return nil
+	}
+	isShell := shellPrograms[prog]
+	var targets []string
+	if isShell {
+		script, ok := shellScriptOperand(words[1:])
+		if !ok {
+			return nil
+		}
+		targets = []string{script}
+	} else {
+		targets = words[1:]
+	}
+	for _, raw := range targets {
+		if !isShell && strings.HasPrefix(raw, "-") {
+			continue // an option, not a target
+		}
+		dir, label, ok := consumerTargetDir(t, prog, raw, cwd)
+		if !ok {
+			continue
+		}
+		dperm, err := t.Stat(dir)
+		if err != nil || !dperm.IsDir {
+			continue
+		}
+		scope, _, writable := t.Writers(dperm, j.user)
+		if !writable {
+			continue
+		}
+		return []probe.Finding{{
+			Path:     source,
+			Evidence: "cron job as " + j.user + " runs '" + prog + "' over " + label + " in " + dir + " writable by " + scope + " (" + dperm.ModeString() + " " + dperm.OwnerString() + "): " + j.cmd,
+			Actor:    scope,
+			Gains:    j.user,
+			Effect:   "plant a file " + prog + " executes to run a command as " + j.user,
+			Command:  "remove non-root write access to " + dir + " (chown root, chmod go-w)",
+			Confirm:  "namei -l " + probe.ShellQuote(dir) + "   # the writable directory " + prog + " executes files from",
+			Exploit:  consumerCommand(prog, dir, j.user),
+		}}
+	}
+	return nil
+}
+
+// consumerTargetDir resolves the directory the actor must be able to create files in
+// for a consumer argument: the directory part of a glob (any consumer), or a directory
+// argument itself (run-parts DIR, ansible-playbook DIR). A plain file argument is not a
+// plant target here (a writable script file is already caught by jobFindings).
+func consumerTargetDir(t probe.Target, prog, raw, cwd string) (dir, label string, ok bool) {
+	if i := strings.IndexAny(raw, "*?["); i >= 0 {
+		glob := raw
+		if !strings.HasPrefix(glob, "/") {
+			glob = path.Join(cwd, glob)
+			i = strings.IndexAny(glob, "*?[")
+		}
+		return path.Dir(glob[:i]), "a glob match", true
+	}
+	if prog == "run-parts" || prog == "ansible-playbook" {
+		d := resolveDir(cwd, raw)
+		if perm, err := t.Stat(d); err == nil && perm.IsDir {
+			return d, "its directory contents", true
+		}
+	}
+	return "", "", false
+}
+
+// consumerCommand is the planting command the finding prints for each consumer.
+func consumerCommand(prog, dir, user string) string {
+	switch prog {
+	case "gnuplot":
+		return "printf 'system(\"cp /bin/bash /tmp/rb; chmod +s /tmp/rb\")\\n' > " + dir + "/val.plt   # runs as " + user + " when gnuplot loads it"
+	case "ansible-playbook":
+		return "write a playbook whose task runs 'cp /bin/bash /tmp/rb; chmod +s /tmp/rb' into " + dir + "   # runs as " + user
+	default: // run-parts and shells execute a planted script
+		return "printf '#!/bin/sh\\ncp /bin/bash /tmp/rb; chmod +s /tmp/rb\\n' > " + dir + "/00val; chmod +x " + dir + "/00val   # runs as " + user
+	}
 }
 
 // interpreters run the script named as their first path operand, so that operand

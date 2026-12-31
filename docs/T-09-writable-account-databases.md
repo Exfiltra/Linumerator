@@ -29,6 +29,25 @@ during login, `su` or `sudo`, so changing one gives nothing unless an administra
 later restores it. `/etc/passwd-` and `/etc/group-` hold no hashes and are not checked.
 (`/etc/master.passwd` is the BSD hash store; Linux does not read it either.)
 
+### 1a. Shadow-format hash backups OUTSIDE /etc (`shadowbackups.go`)
+
+Administrators leave ad-hoc copies of the hash store under `/var/backups`, `/backup`,
+`/backups`, `/root`, `/tmp` and `/var/tmp` (HTB *Sunday*: `/backup/shadow.backup`). These
+are **not** matched by name (LESSONS-LEARNED §6 — a `*.bak`/`*backup*` name match has too
+many harmless hits). Instead, `scanShadowBackups` walks those directories (depth 2, files
+≤ 1 MiB) and reports a file only when its **content** is a shadow database: at least one
+line of the form `existing-account:$id$…:` where the second field is a real `crypt()` hash
+(`$1$`, `$2[abxy]$`, `$5$`, `$6$`, `$7$`, `$y$`/`$gy$` yescrypt) **and** the line has the
+eight colon-separated shadow aging fields (so a two-field `user:$hash` fragment such as a
+bcrypt `.htpasswd` line does not match), **and** the account exists in `/etc/passwd` (a
+hash for an account not on this host is not "usable as it is"). It is reported only when a
+non-root account can reach and read it (same audience/`probe.Reach` logic as the hash
+stores: world-readable, a non-admin group with a confirmed unprivileged member, or a
+group the local files cannot resolve - an LDAP/SSSD group - which is kept as `gid N`).
+Severity HIGH; the gain is **root** when root's hash is in the file, otherwise the named
+accounts (after offline cracking). A `/var/backups/shadow.bak` at the stock `0600` is
+quiet.
+
 For each file:
 
 1. **Write.** `t.Writable(perm, db.effect)` — the membership- and mount-aware helper,
@@ -38,13 +57,18 @@ For each file:
    fire):
    - **World-readable** (`perm.Mode&0o004 != 0`): reports the hashes as exposed to
      `any user on the system` with `Gains: "root (after cracking a hash offline)"`.
-   - **Group-readable** (`perm.Mode&0o040 != 0`): when `perm.Group` is a resolved local
-     group other than `root` and `shadow`, and
-     `t.GroupConfersAccess(perm.Group, "root")` returns `confers && known` (so admin
-     groups and empty groups are excluded), reports the hashes as exposed to
-     `members of group <group>`. Membership in the dedicated `shadow` group on a stock
-     `0640 root:shadow` layout is owned by T-15 (`groupprivesc`) and is not duplicated
-     here.
+   - **Group-readable** (`perm.Mode&0o040 != 0`): when `perm.Group` is a group other
+     than `root` and `shadow`, and `t.GroupConfersAccess(perm.Group, "root")` returns
+     `!known || confers` - an admin group or a local group with no non-root member is
+     excluded, but a group **absent from `/etc/group`** is **kept** (it is typically an
+     LDAP/SSSD group whose members cannot be listed locally, so it cannot be proved
+     empty) - reports the hashes as exposed to `members of group <group>`, the group
+     rendered `gid N` when unresolved, with a `getent group N` hint in the evidence.
+     VM-verified 2026-12-31 on AlmaLinux + SSSD: a `0640 root:<LDAP gid>` `/etc/shadow`
+     and its backups were read by both an LDAP user and a local user holding the LDAP
+     group as a supplementary group. Membership in the dedicated `shadow` group on a
+     stock `0640 root:shadow` layout is owned by T-14 (`groupprivesc`) and is not
+     duplicated here.
 
 ### 2. `/etc/passwd` and `/etc/group` content checks
 
@@ -88,12 +112,13 @@ compat lines, and malformed records:
 |---|---|
 | A missing database/backup, a directory, or a non-regular file | `t.StatFile` |
 | Write access to a backup copy (`passwd-`, `group-`, `shadow-`, `gshadow-`, `shadow~`, `gshadow~`, `shadow.bak`, `master.passwd`): never read by login, `su` or `sudo` | not checked (`hashBackups` is read-only) |
+| Out-of-/etc file that only *looks* like a backup by name, or holds hashes for accounts not on this host, or is not in shadow (8-field crypt) format, or is `0600`/owner-only | `scanShadowBackups` (content + reachability gate) |
 | Stock `0644 root:root` on `/etc/passwd`, `/etc/group` (and their `-` backups) | `readMatters: false`; backups without hashes are not checked |
 | Group-write when the group is `root`, an admin group (`sudo`, `wheel`, `admin`), or an empty group | `probe.Target.Writers` → `GroupConfersAccess` / `AdminGroups` |
 | Owner-write by `root` itself | `probe.Writers` (`perm.Owner != "root"`) |
 | Any writable mode on a read-only mount | `probe.Target.Writers` (`MountOf(...).ReadOnly()`) |
 | Read exposure of a file already reported as writable | `scan` (`continue` after the write finding) |
-| Stock `0640 root:shadow` hash stores (handled by T-15 when `shadow` has members), `0640` admin groups, empty groups, or unresolved numeric GIDs | `scan` (`perm.Group != "" && perm.Group != "root" && perm.Group != "shadow"` + `GroupConfersAccess`) |
+| Stock `0640 root:shadow` hash stores (handled by T-14 when `shadow` has members), `0640` admin groups, or local groups with no non-root member. An **unresolved** (LDAP/SSSD) group is NOT suppressed - it is reported as `gid N`, since it cannot be proved empty | `scan` (`perm.Group != "root" && perm.Group != "shadow"` + `GroupConfersAccess` `!known \|\| confers`) |
 | Safe password placeholders in `/etc/passwd` (`x`, `*`, `!`, `!!`, `*NP*`, `!<hash>`) and `/etc/group` (`""`, `x`, `!`, `!!`, `*`) | `isSafePasswdField`, `isSafeGroupPasswdField` |
 | NIS compat lines (`+...`, `-...`), comments, and malformed records | `scanPasswdContents`, `scanGroupContents` |
 
@@ -109,7 +134,8 @@ Input — `/etc/passwd` at `0646 root:root`:
       severity: CRITICAL
       effect: add or edit accounts, including a second UID 0 user
       who:    any user on the system -> root
-      abuse:  echo "r00t:$(openssl passwd -1 pw):0:0::/root:/bin/bash" >> /etc/passwd   # then: su r00t (pw)
+      abuse:  restrict write access: chown root:root /etc/passwd && chmod go-w /etc/passwd (or remove it)
+      exploit:  echo "r00t:$(openssl passwd -1 pw):0:0::/root:/bin/bash" >> /etc/passwd   # then: su r00t (pw)
 ```
 
 ### (a2) Group-writable `/etc/shadow` (group has a real member)
@@ -122,7 +148,8 @@ Input — `/etc/shadow` at `0660 root:shadow`, with account `svc` in group `shad
       severity: CRITICAL
       effect: install a known password hash for any account, root included
       who:    members of group shadow -> root
-      abuse:  sed -i "s#^root:[^:]*#root:$(openssl passwd -6 pw)#" /etc/shadow   # then: su root (pw)
+      abuse:  restrict write access: chown root:root /etc/shadow && chmod go-w /etc/shadow (or remove it)
+      exploit:  sed -i "s#^root:[^:]*#root:$(openssl passwd -6 pw)#" /etc/shadow   # then: su root (pw)
 ```
 
 With the same mode but an **empty** `shadow` group, nothing is reported: the group
@@ -139,7 +166,9 @@ where `devs` contains `alice`):
       severity: HIGH
       effect: collect every password hash on the host for offline cracking
       who:    any user on the system -> root (after cracking a hash offline)
-      abuse:  cp /etc/shadow.bak /tmp/h; john /tmp/h   # or hashcat -m 1800
+      abuse:  chmod 0600 /etc/shadow.bak && chown root:root /etc/shadow.bak   # portable: RHEL has no shadow group
+      confirm:  namei -l '/etc/shadow.bak'
+      exploit:  cp /etc/shadow.bak /tmp/h; john /tmp/h   # or hashcat -m 1800
 ```
 
 ### (a4) Dangerous `/etc/passwd` or `/etc/group` entries
@@ -151,12 +180,16 @@ Input — extra UID 0 account `r00t` and an unshadowed hash on `legacy`:
       severity: HIGH
       effect: log in or run processes with UID 0 under a non-root account name (r00t)
       who:    account r00t (or anyone who compromises it) -> root
-      abuse:  awk -F: '$3==0' /etc/passwd   # investigate extra UID 0 account 'r00t'
+      abuse:  remove the UID 0 alias 'r00t' (give it a non-zero UID), or justify and document it
+      confirm:  awk -F: '$3==0' /etc/passwd   # lists every UID 0 account; 'r00t' should not be there
+      exploit:  su - r00t   # any shell as r00t runs with UID 0 (root-equivalent)
 [!] /etc/passwd stores a password hash directly in /etc/passwd for account 'legacy'
       severity: MEDIUM
       effect: read password hash for 'legacy' directly from /etc/passwd and crack it offline
       who:    any user on the system -> legacy (after cracking hash offline)
-      abuse:  awk -F: '$1=="legacy"' /etc/passwd > /tmp/pw && john /tmp/pw   # fix: pwconv
+      abuse:  pwconv   # move the hash out of world-readable /etc/passwd into /etc/shadow, then rotate it
+      confirm:  awk -F: '$2!="" && $2!="x" && $2!~/^[!*]/' /etc/passwd   # account line carrying an inline password hash
+      exploit:  awk -F: '$1=="legacy"' /etc/passwd > /tmp/pw && john /tmp/pw   # crack the hash offline
 ```
 
 ### (b) Clean host
@@ -179,6 +212,11 @@ false  T-09   Writable account databases
 **T-09 never returns `probe.Unavailable`.** Unreadable or missing files are skipped.
 
 ## Confirm by hand
+
+The scanner prints a per-finding `confirm:` line: `namei -l <path>`, which lists the mode and
+owner of every component on the way to the target — confirming its writability and the
+searchability of each parent directory (reachability) in one command.
+
 
 ```sh
 stat -c '%n %a %U:%G' /etc/passwd /etc/shadow /etc/group /etc/gshadow \
@@ -203,11 +241,11 @@ findmnt -no OPTIONS -T /etc                          # read-only /etc makes writ
 ## Fix
 
 ```sh
-chown root:root /etc/passwd /etc/group /etc/passwd- /etc/group-
-chown root:shadow /etc/shadow /etc/gshadow
+chown root:root /etc/passwd /etc/group /etc/passwd- /etc/group- /etc/shadow /etc/gshadow
 chmod 0644 /etc/passwd /etc/group
 chmod 0600 /etc/passwd- /etc/group- /etc/shadow- /etc/gshadow- /etc/shadow.bak /etc/master.passwd 2>/dev/null
-chmod 0640 /etc/shadow /etc/gshadow
+# RHEL / CentOS / AlmaLinux use 0000 root:root; Debian / Ubuntu use 0640 root:shadow (0600 root:root is safe everywhere)
+chmod 0600 /etc/shadow /etc/gshadow
 rm -f /etc/shadow~ /etc/gshadow~
 pwconv    # migrate any inline /etc/passwd hashes into /etc/shadow
 grpconv   # migrate any inline /etc/group hashes into /etc/gshadow
@@ -217,12 +255,18 @@ Investigate any unexpected UID 0 account (`vipw`) or empty password (`passwd -l 
 
 ## Known limits
 
-- **A writable `/etc` itself** is reported by T-20, not here. Parent-directory
-  reachability is applied to every file T-09 checks (CHANGE-10).
+- **A writable `/etc` itself** is reported by T-18, not here. Parent-directory
+  reachability is applied to every file T-09 checks.
 - **Empty password fields in `/etc/shadow` are not checked here** (requires root to read
   `/etc/shadow`; T-09 only checks field 2 of `/etc/passwd`).
 - **No SELinux/immutable-flag awareness**: a `chattr +i` file is still reported as
   writable.
+- **Out-of-/etc shadow backups** are only sought under `/var/backups`, `/backup`,
+  `/backups`, `/root`, `/tmp`, `/var/tmp` (depth 2, ≤ 1 MiB). A copy elsewhere, a
+  hash scheme not in the recognised crypt set, or a raw unsalted digest (e.g.
+  `user:<md5hex>` with no `$id$`) is not matched. Verified on real hosts: Ubuntu's
+  stock `/var/backups/shadow.bak` (`0600 root:shadow`) and CentOS's default
+  `$y$` yescrypt hashes both behave correctly (the former quiet, the latter matched).
 
 ## Tests
 
@@ -248,3 +292,14 @@ Investigate any unexpected UID 0 account (`vipw`) or empty password (`passwd -l 
 | `TestPasswordHashInPasswdReportedAndPlaceholdersIgnored` | inline hash in `/etc/passwd` is reported (`MEDIUM`) while `x`, `*`, `!`, `!!`, `*NP*`, `!<hash>` are ignored |
 | `TestRootHashInPasswdRatedHigh` | inline root password hash in `/etc/passwd` is rated `HIGH` |
 | `TestGroupPasswordHashInEtcGroupReported` | inline group hash in `/etc/group` is rated `HIGH` for `sudo` and `MEDIUM` for `devs`, while empty, `x`, `!`, `*` are ignored |
+
+`shadowbackups_test.go` (out-of-/etc hash backups):
+
+| Test | What it pins |
+|---|---|
+| `TestShadowBackupInBackupDirReadable` | world-readable `/backup/shadow.backup` with an existing account's crypt hash → reported |
+| `TestShadowBackupVarBackupsWithRootIsRootGain` | a backup containing root's hash → gains root |
+| `TestShadowBackup0600Quiet` | a `0600` shadow backup → quiet |
+| `TestShadowBackupUnknownAccountIgnored` | a hash for an account not in `/etc/passwd` → ignored |
+| `TestHtpasswdFragmentNotShadow` / `TestBcryptHtpasswdNotShadow` | a two-field `user:$hash` line (incl. bcrypt) → not a shadow backup (8-field gate) |
+| `TestNonShadowFileQuiet` | plain-text / non-crypt content → quiet |

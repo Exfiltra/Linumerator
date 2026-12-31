@@ -61,6 +61,29 @@ A user who is a member of the `root` group still cannot do what root can: on a s
 such a user cannot modify root's files, is not granted sudo, cannot read the password hashes,
 and holds no special powers. Linumerator never treats group membership alone as "you are root".
 
+The same holds for the admin groups (`sudo`, `wheel`, `admin`): their members reach root
+through `sudo` **with their own password**. An attacker who holds such an account through an
+SSH key, a service compromise, or a locked password does not have that password, so anything
+that grants root **without** it is still a real path. Verified on CentOS Stream 10 and Ubuntu
+16.04: a `wheel` member with a locked password got `euid=0` from a `4750 root:wheel` setuid
+`find`, and a `sudo` member whose own `ALL` rule asked for a password got root from a
+`NOPASSWD: /usr/bin/find` rule. So T-04 reports setuid binaries runnable by admin-group or
+gid-0 members (noting the no-password angle), and T-01 reports NOPASSWD grants to admin-group
+members unless they already hold `NOPASSWD: ALL`. Their password-required grants add nothing
+and stay quiet.
+
+There is one wrinkle for the `root` group (gid 0). On a stock RHEL or Debian system its only
+non-root members are the single-purpose system accounts `sync`, `shutdown`, `halt` and
+`operator`, none of which has a login shell — so a plain `0750 root:root` capability binary is
+not a path an ordinary attacker can take. T-06 still reports such a binary (a process already
+running as one of those accounts would gain root), but rates it **low** and says in the evidence
+that the only members are system accounts with no login shell. The moment a real, login-capable
+member is added — a human put in the root group, or a named user granted execute through a POSIX
+ACL — the finding returns to its full severity and names that actor. This is judged from the
+account's shell (`/bin/sync`, `/sbin/halt`, `/sbin/shutdown`, `nologin`, `false` are all treated
+as "cannot run a command"), and the judgement is local to T-06 so the other checks' own notion of
+"can log in" is unchanged.
+
 ## 4. A writable `/etc` is reported — for the right reason
 
 When the `/etc` directory itself is writable, that genuinely does lead to root, but not by
@@ -117,8 +140,7 @@ To stay safe to run on a live system and to avoid false alarms, Linumerator neve
 - captures network traffic to test for sniffing — it infers that from permissions and group
   membership;
 - makes an interactive sudo call — it only uses the form of the command that never prompts;
-- copies secrets into its output — it reports that a file such as the password-hash file is
-  readable, never its contents.
+- dumps account password-hash databases into its output — account-database checks (`T-09`) only report that a file such as `/etc/shadow` is readable, never its contents. By contrast, the exposed-credentials check (`T-17`) deliberately includes matched credential `key=value` snippets in its findings so an operator can confirm usability; treat any generated report log as sensitive output containing live secrets.
 
 ## 8. A session socket you can reach is control; an agent socket you can reach is not
 
@@ -198,6 +220,87 @@ an `LD_PRELOAD` the service sets): one named without a directory is looked up th
 program's `RUNPATH` or `RPATH`, and the preload's own dependencies through its `RPATH`.
 Linumerator skips the dependency-free case unless such a preload is in effect. A line commented
 out with `#` in `/etc/ld.so.preload` preloads nothing and does not count.
+
+## 12. An environment variable preserved by `sudo` matters only if a permitted command uses it
+
+Keeping a dangerous interpreter variable via `env_keep` (such as `PYTHONPATH`, `PERL5LIB`,
+`PERLLIB`, `RUBYLIB`, `RUBYOPT`, `NODE_OPTIONS`, or `BASH_ENV`) looks alarming on its own, but
+it only hands an attacker higher privilege when a permitted `sudo` command actually runs the
+matching interpreter. Preserving `PYTHONPATH` on a rule that only lets a user run a plain
+non-Python binary does nothing. Linumerator reports these variables only when a permitted
+command is confirmed to invoke that interpreter; if a permitted command is unreadable, it
+reports the rule separately at low severity as unconfirmed, and if it is confirmed not to use
+that interpreter, it stays quiet.
+
+## 13. A setuid-root helper running a shell drops privilege unless it raises its real UID
+
+When a setuid-root binary calls `system()` or `popen()`, it launches `/bin/sh` — and the shell
+**drops effective UID 0** back to the caller unless the binary first raises its real UID to 0
+(for example with `setuid(0)`). By contrast, calls in the `execvp`/`execlp` family execute the
+target directly and preserve effective UID 0. Testing both cases live showed that a
+`system()`-based PATH hijack without a UID raise runs the attacker's command as the
+unprivileged caller, not root. So Linumerator reports `execvp`/`execlp` bare-command hijacks
+at high severity, caps shell-exec helpers where a UID raise cannot be confirmed at medium
+unconfirmed, and stays silent on a shell helper with no UID raise.
+
+## 14. Modern Python (3.11+) deep-freezes its startup modules
+
+On Python 2 through 3.10, editing a writable startup module such as `os.py` or `site.py` runs
+attacker code the next time Python starts. On CPython 3.11 and later, those startup modules
+are **deep-frozen** into the interpreter binary, so modifying the on-disk `.py` files is
+inert and does nothing. Just like the dynamic-loader rules in section 11, Linumerator checks
+the detected Python version before reporting a writable standard-library module as a hijack
+path, and reports nothing when the version cannot be determined.
+
+## 15. A writable git hook runs only when executable — and modern git checks ownership
+
+A git hook executes only if its execute bit is set; a non-owner cannot `chmod +x` someone
+else's file, so a writable but non-executable hook is not a path to higher privilege. In
+addition, git 2.35.2 and later refuse to operate on attacker-owned repositories unless
+`safe.directory` explicitly allows them (though a root- or victim-owned repository whose hooks
+are already writable still executes those hooks as root even on git 2.52.0). Linumerator checks
+the execute bit and derives its verdict from the detected git version, reporting low severity
+as unconfirmed on modern or unknown git versions unless `safe.directory=*` is configured.
+
+`git fetch` is not hook-free: on git 2.28 and later it runs the `reference-transaction` hook
+whenever it updates refs (VM-verified on git 2.52: a root `git fetch` ran a planted hook as
+`uid=0`). A root job that only fetches is therefore reported when that hook, or the hooks
+directory, is writable; on git below 2.28 it is not.
+
+## 16. A database server running as root is a root path only when it can write a plugin
+
+MySQL or MariaDB running as OS `root` does not automatically hand every local user a root
+shell. Escalating via a user-defined function (UDF) requires a database account with both
+`FILE` and `CREATE FUNCTION` privileges, plus a `secure_file_priv` setting that leaves
+`plugin_dir` writable. The compiled-in default for `secure_file_priv` varies by build and
+cannot be read statically from disk (RHEL MariaDB defaults open, Debian MariaDB and MySQL 5.7+
+default restricted), so when it is unset Linumerator reports low severity as unconfirmed
+rather than assuming it is open. "Any local user to OS root" applies only when the same
+instance also carries an authentication bypass such as `skip-grant-tables`.
+
+## 17. Daemon configs and append-only helpers depend on what the service runs and allows
+
+A writable configuration file for a daemon such as `fail2ban` or `postfix` is a real path only
+when that service is running or enabled and actually references the file (and for Postfix
+`pipe` transports, `user=root` is refused by Postfix itself). Likewise, an ext4/XFS
+append-only file (`chattr +a`) lets a writer append with `>>`, but blocks truncating (`>`),
+overwriting, renaming, or replacing it through the parent directory. That makes a writable
+`+a` file a usable path only for a script, never for a compiled ELF binary — and
+Linumerator suppresses the replace-via-parent finding for any append-only file. "Script" includes
+a file with no `#!` line that the config hands to an interpreter (udev `RUN+="/bin/sh /x"`,
+`pam_exec.so /bin/sh /x`): the interpreter runs every line, so an appended line runs as root
+(VM-verified on Ubuntu 16.04).
+
+## 18. A config the scanner cannot read is not proof that a service is safe
+
+On RHEL-family hosts `/etc/redis` is `0750 redis:root` and the PostgreSQL and MongoDB data
+directories are `0700`, so an unprivileged scan can read none of their configs, yet any local
+user may still be able to connect without a password (VM-verified on AlmaLinux 9). When a
+database server is running and its config cannot be read, Linumerator reports it at low
+severity as **unconfirmed**, with a `confirm:` command you run by hand. It still never opens a
+connection itself: it only reads files and `/proc`. A config is also paired only with the
+server that actually uses it (by systemd unit, command line, or listening port), never with
+whichever instance happens to be running, so the PID, owner and severity stay accurate.
 
 ---
 

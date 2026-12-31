@@ -39,6 +39,14 @@ type Audience struct {
 	// ACL is set when Users (or Group) come from a POSIX ACL rather than the mode
 	// bits, so the evidence can say so - a named-user ACL grant is invisible in ls.
 	ACL bool
+	// KeepAdmin keeps admin-group (sudo/wheel/admin/root group) members in a
+	// narrowed audience. By default they are dropped as "already root", which is
+	// right where the grant needs nothing sudo does not already give them. A
+	// setuid or capability binary, though, hands root WITHOUT the password sudo
+	// demands, so a member whose password is locked or unknown still gains from
+	// it (VM-verified: T-04 and T-06). uid-0 accounts and the victim are still
+	// dropped.
+	KeepAdmin bool
 }
 
 // Reached is an Audience after reachability. Scope is the human-readable actor
@@ -172,7 +180,11 @@ func splitPath(p string) []string {
 // bits of the mode are only a mask, and named users or groups may hold search
 // permission the mode does not show.
 func (t Target) hasACL(absolute string) bool {
-	sz, err := syscall.Getxattr(t.Path(absolute), "system.posix_acl_access", nil)
+	if t.Xattr != nil {
+		raw, err := t.Xattr(absolute, aclXattr)
+		return err == nil && len(raw) > 0
+	}
+	sz, err := syscall.Getxattr(t.Path(absolute), aclXattr, nil)
 	return err == nil && sz > 0
 }
 
@@ -256,7 +268,7 @@ func (t Target) Reach(absolute string, a Audience, victim string) (Reached, bool
 		return unnarrowed(a), true
 	}
 
-	drop := t.dropSet(victim)
+	drop := t.dropSetFor(a, victim)
 	filter := func(s userSet) []string {
 		var out []string
 		for n := range s.users {
@@ -312,7 +324,7 @@ func (t Target) reachUnlimited(a Audience, victim string) (Reached, bool) {
 	if a.World || a.Group != "" || len(a.Users) == 0 {
 		return Reached{}, false
 	}
-	drop := t.dropSet(victim)
+	drop := t.dropSetFor(a, victim)
 	var users []string
 	for _, u := range a.Users {
 		if !drop[u] {
@@ -338,6 +350,21 @@ func (t Target) dropSet(victim string) map[string]bool {
 	}
 	drop["root"] = true
 	drop[victim] = true
+	return drop
+}
+
+// dropSetFor is dropSet, minus the admin-group members when the audience keeps
+// them (Audience.KeepAdmin).
+func (t Target) dropSetFor(a Audience, victim string) map[string]bool {
+	if !a.KeepAdmin {
+		return t.dropSet(victim)
+	}
+	drop := map[string]bool{"root": true, victim: true}
+	for _, acct := range t.Accounts() {
+		if acct.UID == 0 {
+			drop[acct.Name] = true
+		}
+	}
 	return drop
 }
 

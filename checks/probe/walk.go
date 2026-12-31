@@ -47,11 +47,26 @@ var WalkSkipFSTypes = map[string]bool{
 // followed, so the tree is acyclic; this only guards a pathologically deep tree.
 const walkMaxDepth = 50
 
-var setIDCache struct {
+// walkCache holds the one whole-filesystem walk per process on the live host. The
+// walk collects setuid/setgid files (T-04, T-05, T-12) and file capabilities
+// (T-06) together, so the tree is read once however many checks need it.
+var walkCache struct {
 	sync.Mutex
 	done  bool
-	files []Permission
+	setid []Permission
+	caps  []FileCap
 }
+
+// FileCap is a regular file carrying a security.capability extended attribute,
+// with the attribute's raw bytes (a struct vfs_cap_data, undecoded: decoding and
+// judging it is T-06's job).
+type FileCap struct {
+	Perm Permission
+	Raw  []byte
+}
+
+// capXattr is the extended attribute in which the kernel stores file capabilities.
+const capXattr = "security.capability"
 
 // SetIDFiles lists every regular setuid/setgid file reachable from "/" on the
 // target (equivalent to "find / -xdev-ish -perm -4000 -o -perm -2000" with the
@@ -59,21 +74,38 @@ var setIDCache struct {
 // result is computed once per process; sandbox
 // targets are always walked fresh so unit tests stay independent.
 func SetIDFiles(t Target) []Permission {
-	if t.Root != "" {
-		return walkSetID(t)
-	}
-	setIDCache.Lock()
-	defer setIDCache.Unlock()
-	if !setIDCache.done {
-		setIDCache.files = walkSetID(t)
-		setIDCache.done = true
-	}
-	out := make([]Permission, len(setIDCache.files))
-	copy(out, setIDCache.files)
+	setid, _ := walkOnce(t)
+	out := make([]Permission, len(setid))
+	copy(out, setid)
 	return out
 }
 
-func walkSetID(t Target) []Permission {
+// CapabilityFiles lists every regular file reachable from "/" that carries a
+// security.capability attribute, plus those under /dev/shm (which the "/" walk
+// prunes with /dev). It shares SetIDFiles' walk, prunes and caching. A file is
+// read when it has an execute bit, or when a non-root account owns it (the owner
+// can chmod +x it, and chmod keeps the capability).
+func CapabilityFiles(t Target) []FileCap {
+	_, caps := walkOnce(t)
+	out := make([]FileCap, len(caps))
+	copy(out, caps)
+	return out
+}
+
+func walkOnce(t Target) ([]Permission, []FileCap) {
+	if t.Root != "" {
+		return walkFiles(t)
+	}
+	walkCache.Lock()
+	defer walkCache.Unlock()
+	if !walkCache.done {
+		walkCache.setid, walkCache.caps = walkFiles(t)
+		walkCache.done = true
+	}
+	return walkCache.setid, walkCache.caps
+}
+
+func walkFiles(t Target) ([]Permission, []FileCap) {
 	prunedMounts := map[string]bool{}
 	for _, m := range t.Mounts() {
 		if WalkSkipFSTypes[m.FSType] {
@@ -81,9 +113,10 @@ func walkSetID(t Target) []Permission {
 		}
 	}
 
-	var out []Permission
-	var walk func(dir string, depth int)
-	walk = func(dir string, depth int) {
+	var setid []Permission
+	var caps []FileCap
+	var walk func(dir string, depth int, wantSetID bool)
+	walk = func(dir string, depth int, wantSetID bool) {
 		if depth > walkMaxDepth {
 			return
 		}
@@ -93,21 +126,42 @@ func walkSetID(t Target) []Permission {
 				if walkPruneDirs[child] || prunedMounts[child] {
 					continue
 				}
-				walk(child, depth+1)
+				walk(child, depth+1, wantSetID)
 				continue
 			}
-			// Only regular files carry an exploitable setuid bit; skip symlinks
-			// (the kernel ignores their bit) and sockets/devices/pipes without a stat.
+			// Only regular files carry an exploitable setuid bit or file capability;
+			// skip symlinks (never followed) and sockets/devices/pipes without a stat.
 			if entry.Type() != 0 {
 				continue
 			}
-			if perm, ok, _ := t.StatFile(child); ok && (perm.SetUID() || perm.SetGID()) {
-				out = append(out, perm)
+			perm, ok, _ := t.StatFile(child)
+			if !ok {
+				continue
+			}
+			if wantSetID && (perm.SetUID() || perm.SetGID()) {
+				setid = append(setid, perm)
+			}
+			// The kernel applies file capabilities only at execve(2), which needs an
+			// execute bit - but a non-root OWNER can add one with chmod, and chmod
+			// keeps security.capability (only a write or chown clears it). VM-verified
+			// 2026-12-31: a 0644 bob:bob cap_setuid=ep file, chmod +x by bob, gave
+			// uid 0. So a non-executable file is read too when a non-root account
+			// owns it; root-owned non-executable files stay skipped (cheap walk).
+			if perm.Mode&0o111 != 0 || perm.UID != 0 {
+				if raw, err := t.Getxattr(child, capXattr); err == nil && len(raw) > 0 {
+					caps = append(caps, FileCap{Perm: perm, Raw: raw})
+				}
 			}
 		}
 	}
-	walk("/", 0)
-	return out
+	walk("/", 0, true)
+	// /dev/shm is a world-writable tmpfs pruned with /dev above. SetIDFiles keeps
+	// its historical scope (T-05 covers /dev/shm itself); capabilities are
+	// collected there too, as the getcap-based T-06 always searched it.
+	if !prunedMounts["/dev/shm"] {
+		walk("/dev/shm", 1, false)
+	}
+	return setid, caps
 }
 
 // IsPrunedMount reports whether point is a mount the shared walk skips.

@@ -1,4 +1,4 @@
-# T-16 — Writable directories on the command search path
+# T-15 — Writable directories on the command search path
 
 ATT&CK: T1574.007. Package: `checks/pkg/pathdirs`. Covers the fixed search-path
 directories and the PATH values defined in `/etc`.
@@ -35,7 +35,7 @@ Every finding:
 
 ### PATH values defined in `/etc`
 
-After the fixed list, T-16 extracts every PATH value configured in these
+After the fixed list, T-15 extracts every PATH value configured in these
 sources (`etcPathDefs`):
 
 | Source | What is parsed |
@@ -112,7 +112,7 @@ Run block:
 
 ```text
 
-[+] T-16 - Writable directories on the command search path
+[+] T-15 - Writable directories on the command search path
 [!] /usr/local/bin is writable by any user on the system (0777 root:root)
       severity: CRITICAL
       effect: plant or replace a binary that a root cron job, service or admin shell then runs -> run any command as root
@@ -124,45 +124,43 @@ Run block:
 Summary line:
 
 ```text
-true   T-16   Writable directories on the command search path
+true   T-15   Writable directories on the command search path
 ```
 
 Confirmed findings:
 
 ```text
 Confirmed findings:
-  T-16 /usr/local/bin is writable by any user on the system (0777 root:root) -> plant or replace a binary that a root cron job, service or admin shell then runs -> run any command as root
-  T-16 severity: CRITICAL
-  T-16 who:     any user on the system -> root
-  T-16 gains:  run any command (as root)
-  T-16 run any command:  cp /tmp/payload /usr/local/bin/<name-root-runs>   # executed as root when a root process invokes <name-root-runs>
-       see docs/T-16-writable-path-dirs.md
+  T-15 /usr/local/bin is writable by any user on the system (0777 root:root) -> plant or replace a binary that a root cron job, service or admin shell then runs -> run any command as root
+  T-15 severity: CRITICAL
+  T-15 who:     any user on the system -> root
+  T-15 gains:  run any command (as root)
+  T-15 run any command:  cp /tmp/payload /usr/local/bin/<name-root-runs>   # executed as root when a root process invokes <name-root-runs>
+       see docs/T-15-writable-path-dirs.md
 ```
 
-### Positive: PATH defined in `/etc` (VM-verified)
+### Positive: PATH defined in `/etc`
 
-Captured on Ubuntu 16.04 (2026-12-21), scanning as root and as the non-admin
-seed user, with `/etc/cron.d/zz-linum-test` containing `PATH=.:/usr/bin:/bin`
-and `/etc/profile.d/zz-linum.sh` appending `/opt/linumtest/pathdir` (`0777`):
+Assumed state: `/etc/cron.d/custom-job` defines `PATH=.:/usr/bin:/bin` and
+`/etc/profile.d/custom-path.sh` appends `/opt/custom/bin` (`0777`):
 
 ```text
-[+] T-16 - Writable directories on the command search path
-[!] /etc/cron.d/zz-linum-test defines PATH containing '.' (current working directory)
+[+] T-15 - Writable directories on the command search path
+[!] /etc/cron.d/custom-job defines PATH containing '.' (current working directory)
       severity: CRITICAL
       effect: place a trojan binary in a working directory (such as /tmp) and have root execute it when invoking a command
       who:    any user who owns or can write a directory where root runs a command -> root
       gains:  run any command (as root)
-        run any command:  printf '#!/bin/sh\nid\n' > /tmp/<cmd> && chmod +x /tmp/<cmd>   # executed as root if root runs <cmd> while in /tmp (fix: remove '.' / relative entries from /etc/cron.d/zz-linum-test)
-[!] /opt/linumtest/pathdir is writable by any user on the system (0777 root:root) (on PATH in /etc/profile.d/zz-linum.sh)
+        run any command:  printf '#!/bin/sh\nid\n' > /tmp/<cmd> && chmod +x /tmp/<cmd>   # executed as root if root runs <cmd> while in /tmp (fix: remove '.' / relative entries from /etc/cron.d/custom-job)
+[!] /opt/custom/bin is writable by any user on the system (0777 root:root) (on PATH in /etc/profile.d/custom-path.sh)
       severity: CRITICAL
       effect: plant or replace a binary that a root cron job, service or admin shell then runs -> run any command as root
       who:    any user on the system -> root
       gains:  run any command (as root)
-        run any command:  cp /tmp/payload /opt/linumtest/pathdir/<name-root-runs>   # executed as root when a root process invokes <name-root-runs>
+        run any command:  cp /tmp/payload /opt/custom/bin/<name-root-runs>   # executed as root when a root process invokes <name-root-runs>
 ```
 
-The same findings were produced on CentOS Stream 10. Stock Ubuntu 16.04 and
-CentOS Stream 10 `/etc` PATH definitions are clean.
+Stock `/etc` PATH definitions on standard Linux distributions are clean.
 
 ### Other evidence forms
 
@@ -196,20 +194,25 @@ The rest of each block is identical to the positive example.
 
 ```text
 
-[+] T-16 - Writable directories on the command search path
+[+] T-15 - Writable directories on the command search path
 ```
 
 ```text
-false  T-16   Writable directories on the command search path
+false  T-15   Writable directories on the command search path
 ```
 
 ### Error
 
-T-16 never returns `probe.Unavailable`. Missing directories are skipped, and an
+T-15 never returns `probe.Unavailable`. Missing directories are skipped, and an
 unreadable `/proc/mounts` just disables the read-only gate. `error` appears only
 on a panic: `[error] could not complete: the check panicked: <panic value>`.
 
 ## Confirm by hand
+
+The scanner prints a per-finding `confirm:` line: `namei -l <path>`, which lists the mode and
+owner of every component on the way to the target — confirming its writability and the
+searchability of each parent directory (reachability) in one command.
+
 
 ```sh
 ls -ldL /usr/local/sbin /usr/local/bin /usr/sbin /usr/bin /sbin /bin   # group/world write, or a non-root owner
@@ -265,5 +268,5 @@ directory on root's `PATH`.
 - `TestWritableDirOnEtcPathReported`: `0777` directory on `secure_path` is CRITICAL with `(on PATH in /etc/sudoers)`.
 - `TestEtcPathDirAlreadyInSearchPathReportedOnce`: no duplicate for a fixed-list directory repeated in `/etc/environment`.
 
-Live-host harness: `tools/selftest/fulltest.sh` (T-16 block makes
+Live-host harness: `tools/selftest/fulltest.sh` (T-15 block makes
 `/usr/local/sbin` world-writable).

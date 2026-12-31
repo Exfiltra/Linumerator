@@ -23,14 +23,14 @@ rm -f /etc/systemd/system/st_t08.service /etc/systemd/system/st_t08b.service
 systemctl daemon-reload 2>/dev/null || true
 rm -f /etc/ld.so.conf.d/st_t10.conf /etc/profile.d/st_t11.sh
 rm -f /etc/ssh/sshd_config.d/st_t18.conf /etc/ssh/sshd_config.d/st_t23.conf
-# T-20 / ACL#7 / T-24 / T-27 planted files
+# T-18 / ACL#7 / T-21 / T-24 planted files
 rm -f /etc/modprobe.d/st_t20.conf /etc/modprobe.d/st_acl.conf
 rm -f /etc/init.d/st_t24
 rm -f /etc/my.cnf.d/st_t27.cnf
 [ -e "$ROOT/.made_pg" ]    && rm -rf /etc/postgresql
 [ -e "$ROOT/.made_redis" ] && rm -rf /etc/redis
 [ -e "$ROOT/.made_mycnfd" ] && rmdir /etc/my.cnf.d 2>/dev/null
-# T-26 listening socket: kill the holder process (owned by root, not a test user) then
+# T-23 listening socket: kill the holder process (owned by root, not a test user) then
 # remove the socket and the tmux dir we created.
 [ -e "$ROOT/.t26pid" ] && kill "$(cat "$ROOT/.t26pid")" 2>/dev/null
 rm -f /tmp/tmux-0/default; rmdir /tmp/tmux-0 2>/dev/null
@@ -160,7 +160,7 @@ else note "ptrace_scope" "${cur:-n/a}"; fi
 cur=$(cat /proc/sys/kernel/randomize_va_space 2>/dev/null)
 if [ -n "$exp_aslr" ]; then [ "$cur" = "$exp_aslr" ] && note "ASLR" "$cur (restored)" || fail "ASLR" "$cur != saved $exp_aslr"
 else note "ASLR" "${cur:-n/a}"; fi
-# extra T-21 sysctls restored from saved vals (suid_dumpable, protected_symlinks)
+# extra T-19 sysctls restored from saved vals (suid_dumpable, protected_symlinks)
 cur=$(cat /proc/sys/fs/suid_dumpable 2>/dev/null)
 if [ -n "$exp_dumpable" ]; then [ "$cur" = "$exp_dumpable" ] && note "suid_dumpable" "$cur (restored)" || fail "suid_dumpable" "$cur != saved $exp_dumpable"
 else note "suid_dumpable" "${cur:-n/a}"; fi
@@ -171,7 +171,7 @@ else note "protected_symlinks" "${cur:-n/a}"; fi
 # database config dirs we created must be gone
 [ "$made_pg" = 1 ]    && { [ -d /etc/postgresql ] && fail "/etc/postgresql" "dir we created remains" || note "/etc/postgresql" "removed"; }
 [ "$made_redis" = 1 ] && { [ -d /etc/redis ]      && fail "/etc/redis" "dir we created remains"      || note "/etc/redis" "removed"; }
-# T-26 socket + dir gone
+# T-23 socket + dir gone
 [ -S /tmp/tmux-0/default ] && fail "tmux socket" "still present" || note "tmux socket" "absent"
 
 # group memberships stripped

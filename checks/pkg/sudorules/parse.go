@@ -24,6 +24,8 @@ type Cmnd struct {
 	NoExec       bool   // runs under NOEXEC: sudo blocks it from exec()ing a new process
 	Setenv       bool   // runs under SETENV: the caller may set env vars (e.g. LD_PRELOAD) on the command line
 	ExecExplicit bool   // carried an explicit EXEC: tag, which re-enables exec even under a global "Defaults noexec"
+	NoSetenv     bool   // carried an explicit NOSETENV: tag, which overrides "Defaults setenv" for this command
+	NoPasswd     bool   // runs under NOPASSWD: (tags carry forward until a PASSWD: tag resets them)
 }
 
 // Rule is one parsed user specification, after alias expansion.
@@ -43,15 +45,37 @@ type Policy struct {
 	Rules         []Rule
 	PreloadKept   bool            // an unscoped "Defaults env_keep" preserves LD_PRELOAD or LD_LIBRARY_PATH for every user
 	PreloadScopes map[string]bool // per-"Defaults:scope" effective keep (global + that scope's lines), keyed by the raw scope token (user, %group, or ALL); overrides PreloadKept for that scope
-	SetenvKept    bool            // an unscoped "Defaults setenv" lets every user pass LD_PRELOAD (and any env var) on the sudo command line, even without env_keep
-	SetenvScopes  map[string]bool // per-"Defaults:scope" effective setenv, keyed like PreloadScopes; overrides SetenvKept for that scope
-	GlobalNoExec  bool            // a global "Defaults noexec" or "Defaults intercept" blocks exec break-outs for every command
-	NoExecScopes  map[string]bool // per-"Defaults:scope" effective noexec/intercept, keyed like PreloadScopes; overrides GlobalNoExec for that invoker
-	NoExecCmds    map[string]bool // per-"Defaults!cmd" effective noexec/intercept, keyed by the command spec it scopes
-	Readable      bool            // the policy could be determined (file read, or sudo -l)
-	Partial       bool            // only readable drop-ins were parsed: /etc/sudoers was unreadable and sudo -n -l gave nothing
-	ViaSudoL      bool            // determined from "sudo -l", not the files (current user only)
-	Source        string          // where the rules came from, for the finding path
+	// InterpKept / InterpScopes track the code-loading interpreter variables
+	// (PYTHONPATH, PERL5LIB, ...) preserved by env_keep, in the same per-var,
+	// per-scope form as Preload* above. T-02 reports one of these only when a
+	// permitted command actually runs the matching interpreter (envvars.go).
+	InterpKept   map[string]bool            // global env_keep: variable name -> kept
+	InterpScopes map[string]map[string]bool // "Defaults:scope" -> variable name -> kept, recorded only where it differs from InterpKept
+	SetenvKept   bool                       // an unscoped "Defaults setenv" lets every user pass LD_PRELOAD (and any env var) on the sudo command line, even without env_keep
+	SetenvScopes map[string]bool            // per-"Defaults:scope" effective setenv, keyed like PreloadScopes; overrides SetenvKept for that scope
+	GlobalNoExec bool                       // a global "Defaults noexec" or "Defaults intercept" blocks exec break-outs for every command
+	NoExecScopes map[string]bool            // per-"Defaults:scope" effective noexec/intercept, keyed like PreloadScopes; overrides GlobalNoExec for that invoker
+	NoExecCmds   map[string]bool            // per-"Defaults!cmd" effective noexec/intercept, keyed by the command spec it scopes
+	// SecurePath* record whether "Defaults secure_path=" is in effect. When it is,
+	// sudo overrides the caller's PATH, so a relative command inside a sudo-run
+	// script cannot be hijacked (VM-verified: secure_path wins even over env_keep
+	// += PATH). When unset, sudo uses the caller's PATH, so relative commands in a
+	// readable sudo script are hijackable (the Previse case).
+	SecurePathSet    bool            // a global "Defaults secure_path=" is present
+	SecurePathScopes map[string]bool // per-"Defaults:scope" presence, overriding the global for that invoker
+	// PathKept* record whether the caller's exported PATH survives into the
+	// command: under env_reset only when env_keep still matches PATH, under
+	// !env_reset unless env_delete/env_check matches it. The Defaults are replayed
+	// on top of the installed sudo's compiled-in baseline ("sudo -V" as root,
+	// else upstream's defaults), see pathenv.go. RHEL/CentOS stock sudoers
+	// replaces env_keep with "Defaults env_keep = ..." and so drops PATH.
+	PathKept       bool
+	PathKeptScopes map[string]bool // per-"Defaults:scope" effective PathKept, recorded only where it differs
+	ExemptGroup    string          // effective exempt_group: secure_path does not apply to its members
+	Readable       bool            // the policy could be determined (file read, or sudo -l)
+	Partial        bool            // only readable drop-ins were parsed: /etc/sudoers was unreadable and sudo -n -l gave nothing
+	ViaSudoL       bool            // determined from "sudo -l", not the files (current user only)
+	Source         string          // where the rules came from, for the finding path
 }
 
 var sudoTags = map[string]bool{
@@ -81,6 +105,10 @@ func Parse(t probe.Target) Policy {
 	var content strings.Builder
 
 	mainReadable := false
+	// Files already pulled in through an #include/@include or
+	// #includedir/@includedir directive (includes.go), so the /etc/sudoers.d pass
+	// below does not read one twice.
+	seen := map[string]bool{mainFile: true}
 	// Only read a sudoers source sudo itself would honour. sudo refuses a file that
 	// is world-writable, not owned by root, or group-writable by a non-root group,
 	// and ignores its rules entirely (a world-writable /etc/sudoers disables sudo
@@ -90,7 +118,7 @@ func Parse(t probe.Target) Policy {
 	if sudoersHonoured(t, mainFile) {
 		if main, err := t.Read(mainFile); err == nil {
 			mainReadable = true
-			content.WriteString(main)
+			content.WriteString(expandIncludes(t, main, mainFile, 0, seen))
 			content.WriteString("\n")
 		}
 	}
@@ -100,14 +128,18 @@ func Parse(t probe.Target) Policy {
 			continue
 		}
 		fragPath := dropInDir + "/" + entry.Name()
+		if seen[fragPath] {
+			continue // already read inline through the main file's #includedir
+		}
 		if !sudoersHonoured(t, fragPath) {
 			continue // sudo ignores this drop-in, so its rules are not live
 		}
 		if frag, err := t.Read(fragPath); err == nil {
+			seen[fragPath] = true
 			if hasActiveSudoersContent(frag) {
 				dropInActive = true
 			}
-			content.WriteString(frag)
+			content.WriteString(expandIncludes(t, frag, fragPath, 1, seen))
 			content.WriteString("\n")
 		}
 	}
@@ -132,14 +164,22 @@ func Parse(t probe.Target) Policy {
 	// rules in the unreadable files (VM-verified on Ubuntu 16.04, 2026-12-21).
 	if !mainReadable {
 		if out, err := t.Command("sudo", "-n", "-l"); err == nil {
-			if rules, preload, setenv, noExec, ok := parseSudoL(out); ok {
+			if rules, preload, interp, setenv, noExec, _, dtext, ok := parseSudoL(out); ok {
 				policy.Readable = true
 				policy.ViaSudoL = true
 				policy.Source = "sudo -l"
 				policy.Rules = rules
 				policy.PreloadKept = preload
+				policy.InterpKept = interp
 				policy.SetenvKept = setenv
 				policy.GlobalNoExec = noExec
+				// sudo -l prints the Defaults already resolved for this user; the
+				// compiled-in baseline is only visible to root, so upstream's is
+				// assumed when it is not (pathenv.go).
+				base := observeBaseline(t)
+				policy.SecurePathSet = securePathFrom(dtext, base.SecurePath)
+				policy.PathKept = pathKeptIn(dtext, base)
+				policy.ExemptGroup = exemptGroupIn(dtext, base.ExemptGroup)
 				return policy
 			}
 		}
@@ -198,12 +238,21 @@ func Parse(t probe.Target) Policy {
 		}
 		policy.Rules = append(policy.Rules, parseUserSpec(line, aliases)...)
 	}
+	resolveUIDTokens(t, policy.Rules)
 	// Evaluate the global Defaults together, in order, so a later "env_keep -=" or
 	// "env_keep =" can undo an earlier "env_keep +=".
 	defaults := globalDefaults.String()
 	policy.PreloadKept = preloadKeptIn(defaults)
+	policy.InterpKept = envKeptSet(defaults, interpEnvVarNames)
 	policy.SetenvKept = defaultsFlagOn(defaults, "setenv")
 	policy.GlobalNoExec = noExecIn(defaults)
+	// PATH handling is replayed on top of the installed sudo's compiled-in
+	// baseline (env_reset, env_keep, a --with-secure-path build), with any setting
+	// a root-scoped Defaults could have leaked into "sudo -V" reset to upstream.
+	base := observeBaseline(t).sanitizedFor(rootScopedText(t, scopedDefaults))
+	policy.SecurePathSet = securePathFrom(defaults, base.SecurePath)
+	policy.PathKept = pathKeptIn(defaults, base)
+	policy.ExemptGroup = exemptGroupIn(defaults, base.ExemptGroup)
 
 	// A scoped user sees the global Defaults first, then their own scoped lines, so
 	// the effective keep is both evaluated together in that order (a scoped
@@ -229,6 +278,32 @@ func Parse(t probe.Target) Policy {
 				policy.NoExecScopes = map[string]bool{}
 			}
 			policy.NoExecScopes[scope] = effective
+		}
+		if effective := pathKeptIn(scoped, base); effective != policy.PathKept {
+			if policy.PathKeptScopes == nil {
+				policy.PathKeptScopes = map[string]bool{}
+			}
+			policy.PathKeptScopes[scope] = effective
+		}
+		if effective := securePathFrom(scoped, base.SecurePath); effective != policy.SecurePathSet {
+			if policy.SecurePathScopes == nil {
+				policy.SecurePathScopes = map[string]bool{}
+			}
+			policy.SecurePathScopes[scope] = effective
+		}
+		// Per-scope interpreter env_keep: record only variables whose kept state
+		// differs from the global value for this scope.
+		scopedInterp := envKeptSet(scoped, interpEnvVarNames)
+		for _, v := range interpEnvVarNames {
+			if scopedInterp[v] != policy.InterpKept[v] {
+				if policy.InterpScopes == nil {
+					policy.InterpScopes = map[string]map[string]bool{}
+				}
+				if policy.InterpScopes[scope] == nil {
+					policy.InterpScopes[scope] = map[string]bool{}
+				}
+				policy.InterpScopes[scope][v] = scopedInterp[v]
+			}
 		}
 	}
 	// Per-command "Defaults!cmd noexec": the command sees the global Defaults first,
@@ -273,7 +348,7 @@ func noExecIn(text string) bool {
 //
 // ok is false when the output is not a recognisable listing (e.g. "sudo: a
 // password is required"), so the caller can keep reporting an Error.
-func parseSudoL(output string) (rules []Rule, preloadKept, setenvKept, globalNoExec, ok bool) {
+func parseSudoL(output string) (rules []Rule, preloadKept bool, interpKept map[string]bool, setenvKept, globalNoExec, securePathSet bool, defaultsText string, ok bool) {
 	user := "the current user"
 	inCmds, inDefaults := false, false
 	var defaults strings.Builder
@@ -307,9 +382,11 @@ func parseSudoL(output string) (rules []Rule, preloadKept, setenvKept, globalNoE
 	// command they may run.
 	d := defaults.String()
 	preloadKept = preloadKeptIn(d)
+	interpKept = envKeptSet(d, interpEnvVarNames)
 	setenvKept = defaultsFlagOn(d, "setenv")
 	globalNoExec = defaultsFlagOn(d, "noexec") || defaultsFlagOn(d, "intercept")
-	return rules, preloadKept, setenvKept, globalNoExec, ok
+	securePathSet = securePathIn(d)
+	return rules, preloadKept, interpKept, setenvKept, globalNoExec, securePathSet, d, ok
 }
 
 // parseSudoLRule parses one "(runas) [TAG:] command" line from "sudo -l".
@@ -354,21 +431,23 @@ func ignored(name string) bool {
 func hasActiveSudoersContent(content string) bool {
 	for _, raw := range strings.Split(content, "\n") {
 		trimmed := strings.TrimSpace(raw)
-		if trimmed != "" && !strings.HasPrefix(trimmed, "#") {
+		if trimmed != "" && !isCommentLine(trimmed) {
 			return true
 		}
 	}
 	return false
 }
 
-// logicalLines strips comments and blank lines and joins backslash continuations.
+// logicalLines strips comments, blank lines and (already expanded) include
+// directives, and joins backslash continuations. A line that starts with a
+// "#uid" user token ("#1004 ALL=...") is a user specification, not a comment.
 func logicalLines(content string) []string {
 	var lines []string
 	var pending string
 	for _, raw := range strings.Split(content, "\n") {
 		line := strings.ReplaceAll(raw, "\t", " ")
 		trimmed := strings.TrimSpace(line)
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+		if trimmed == "" || isCommentLine(trimmed) || isIncludeLine(trimmed) {
 			continue
 		}
 		if strings.HasSuffix(trimmed, "\\") {
@@ -392,6 +471,21 @@ var loaderVars = []string{"LD_PRELOAD", "LD_LIBRARY_PATH"}
 // envKeepRe captures each "env_keep <op> <list>" clause: the operator (=, +=, -=)
 // and the variable list (quoted, or a single bare token as "sudo -l" prints it).
 var envKeepRe = regexp.MustCompile(`env_keep\s*(\+=|-=|=)\s*("[^"]*"|[^\s,]+)`)
+
+// securePathRe matches "secure_path=" assignments and "!secure_path" negations
+// in Defaults text so securePathIn can evaluate them in order.
+var securePathRe = regexp.MustCompile(`(?:\bsecure_path\s*=|!secure_path\b)`)
+
+// securePathIn reports whether Defaults text leaves secure_path enabled. It is
+// order-sensitive so a later "!secure_path" (e.g. a scoped Defaults:user
+// override after a global Defaults secure_path=...) turns it back off.
+func securePathIn(text string) bool {
+	set := false
+	for _, m := range securePathRe.FindAllString(text, -1) {
+		set = !strings.HasPrefix(m, "!")
+	}
+	return set
+}
 
 // preloadKeptIn reports whether the Defaults text leaves LD_PRELOAD or
 // LD_LIBRARY_PATH in the environment across sudo. It is operator-aware and
@@ -743,8 +837,10 @@ func dropNegated(users []string) []string {
 // grants, and are dropped so a denied command is never reported as runnable.
 func parseCmndSpec(spec string, aliases map[string][]string) (cmnds []Cmnd, denied []string, noPasswd bool) {
 	noExec := false
+	cmdNoPasswd := false
 	intercept := false
 	setenv := false
+	noSetenv := false
 	execExplicit := false
 	for _, part := range splitTopLevel(spec, ',') {
 		part = strings.TrimSpace(part)
@@ -771,6 +867,9 @@ func parseCmndSpec(spec string, aliases map[string][]string) (cmnds []Cmnd, deni
 			switch head {
 			case "NOPASSWD":
 				noPasswd = true
+				cmdNoPasswd = true
+			case "PASSWD":
+				cmdNoPasswd = false
 			case "NOEXEC":
 				noExec = true
 				execExplicit = false
@@ -782,9 +881,9 @@ func parseCmndSpec(spec string, aliases map[string][]string) (cmnds []Cmnd, deni
 			case "NOINTERCEPT":
 				intercept = false
 			case "SETENV":
-				setenv = true
+				setenv, noSetenv = true, false
 			case "NOSETENV":
-				setenv = false
+				setenv, noSetenv = false, true
 			}
 			part = strings.TrimSpace(part[colon+1:])
 		}
@@ -814,10 +913,10 @@ func parseCmndSpec(spec string, aliases map[string][]string) (cmnds []Cmnd, deni
 					denied = append(denied, strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(m), "!")))
 					continue
 				}
-				cmnds = append(cmnds, Cmnd{Spec: m, NoExec: blocked, Setenv: setenv, ExecExplicit: execExplicit})
+				cmnds = append(cmnds, Cmnd{Spec: m, NoExec: blocked, Setenv: setenv, ExecExplicit: execExplicit, NoSetenv: noSetenv, NoPasswd: cmdNoPasswd})
 			}
 		} else {
-			cmnds = append(cmnds, Cmnd{Spec: part, NoExec: blocked, Setenv: setenv, ExecExplicit: execExplicit})
+			cmnds = append(cmnds, Cmnd{Spec: part, NoExec: blocked, Setenv: setenv, ExecExplicit: execExplicit, NoSetenv: noSetenv, NoPasswd: cmdNoPasswd})
 		}
 	}
 	return cmnds, denied, noPasswd

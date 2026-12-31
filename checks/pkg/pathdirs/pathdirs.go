@@ -1,4 +1,4 @@
-// Package pathdirs implements check T-16: writable directories and unsafe
+// Package pathdirs implements check T-15: writable directories and unsafe
 // relative entries on the system command search path.
 //
 // A root shell, a cron job or a systemd service usually runs bare command names

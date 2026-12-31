@@ -9,6 +9,7 @@
 package probe
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -17,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 )
 
 // CommandRunner executes a program on the inspected target and returns its
@@ -32,6 +34,10 @@ type Target struct {
 	Out io.Writer
 	// Run executes commands. nil means "no command is available".
 	Run CommandRunner
+	// Xattr reads an extended attribute of an absolute host path. nil means the
+	// real getxattr(2) on Path(absolute). Unit tests set it to supply attributes
+	// (such as security.capability) that an unprivileged sandbox cannot write.
+	Xattr func(absolute, name string) ([]byte, error)
 }
 
 // DefaultOut is where System() targets send their findings. The runner points it
@@ -61,9 +67,41 @@ func Sandbox(root string, output map[string]string) Target {
 	}
 }
 
-// HostCommand runs a program and returns stdout and stderr together.
+// CommandTimeout bounds every external command the live scan runs. Each command
+// the checks invoke is a quick, local, read-only query (sudo -n -l, dpkg -S,
+// systemctl show, tmux server-access ...); none legitimately runs this long. The
+// bound exists so a single hung child can never stall the whole scan - which is
+// exactly what happened against a planted tmux socket, where a grandchild ignored
+// the inner "timeout 5" wrapper and the scanner blocked indefinitely reading its
+// output pipe.
+var CommandTimeout = 15 * time.Second
+
+// HostCommand runs a program and returns stdout and stderr together, under
+// CommandTimeout. On expiry the child's whole process group is killed (so a
+// grandchild cannot keep running), and WaitDelay guarantees the read returns even
+// when a surviving descendant still holds the output pipe open. A timeout surfaces
+// as a non-nil error with whatever output was produced, which the checks already
+// treat as "could not confirm".
 func HostCommand(name string, args ...string) (string, error) {
-	out, err := exec.Command(name, args...).CombinedOutput()
+	ctx, cancel := context.WithTimeout(context.Background(), CommandTimeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, name, args...)
+	// New process group, so the whole tree can be signalled at once.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	// On timeout, SIGKILL the process group (negative pid), not just the leader,
+	// so a grandchild that ignores SIGTERM (the default Cancel) is still stopped.
+	cmd.Cancel = func() error {
+		if cmd.Process != nil {
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		}
+		return nil
+	}
+	// After the leader is gone, do not wait forever on output pipes a leaked
+	// descendant may still hold: close them and return shortly.
+	cmd.WaitDelay = 2 * time.Second
+
+	out, err := cmd.CombinedOutput()
 	return string(out), err
 }
 
@@ -96,6 +134,23 @@ func (t Target) Entries(absoluteDir string) []os.DirEntry {
 		return nil
 	}
 	return entries
+}
+
+// Getxattr returns one extended attribute of an absolute host path, through the
+// target's Xattr hook when set and getxattr(2) otherwise. It follows symlinks;
+// callers that must not (the filesystem walk) only pass regular files.
+func (t Target) Getxattr(absolute, name string) ([]byte, error) {
+	if t.Xattr != nil {
+		return t.Xattr(absolute, name)
+	}
+	// 256 bytes covers every security.capability revision (at most 24 bytes); a
+	// larger attribute returns ERANGE, which callers treat as unreadable.
+	buf := make([]byte, 256)
+	n, err := syscall.Getxattr(t.Path(absolute), name, buf)
+	if err != nil {
+		return nil, err
+	}
+	return buf[:n], nil
 }
 
 // Command runs a program on the target. It fails when the target has no command
@@ -354,8 +409,17 @@ func (t Target) WritersReach(perm Permission, victim string) (Reached, bool) {
 	for _, u := range aclUsers {
 		addNamed(u)
 	}
+	var unresolvedGroup string
 	for _, g := range aclGroups {
 		if g == "root" || g == victim || AdminGroups[g] {
+			continue
+		}
+		if IsUnresolvedID(g) {
+			// A gid absent from /etc/group (LDAP/SSSD): its members cannot be listed
+			// locally, so it is kept as a group audience rather than dropped.
+			if unresolvedGroup == "" {
+				unresolvedGroup = g
+			}
 			continue
 		}
 		for _, u := range t.GroupMembers(g) {
@@ -366,10 +430,12 @@ func (t Target) WritersReach(perm Permission, victim string) (Reached, bool) {
 	// Group and world writers first; then named ACL writers; the owner is the
 	// writer only when nobody else is, matching writerScope ("its owner X" means
 	// "only its owner").
-	if worldWrites || groupWrites || len(namedUsers) > 0 {
+	if worldWrites || groupWrites || len(namedUsers) > 0 || unresolvedGroup != "" {
 		a := Audience{World: worldWrites, Users: namedUsers, ACL: len(namedUsers) > 0}
 		if groupWrites {
 			a.Group = perm.GroupNameOrDefault()
+		} else if unresolvedGroup != "" {
+			a.Group, a.ACL = unresolvedGroup, true
 		}
 		if r, ok := t.Reach(perm.Path, a, victim); ok {
 			return r, true

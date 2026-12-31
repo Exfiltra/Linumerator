@@ -5,10 +5,10 @@
 #   T-08  writable DT_RPATH/DT_RUNPATH dirs of a systemd ExecStart ELF binary
 #   T-12  container-runtime edges: runtimes, socket-owner rule, docker-group
 #         gating, privileged-vs-confined container escape, bind-mounted socket
-#   T-24  writable SysV init scripts, inetd/xinetd config, and server binaries
-#   T-25  writable/replaceable programs of RUNNING processes (exe + interp script)
-#   T-26  session sockets (tmux server-access ACL)
-#   T-27  database trust (pg_hba trust, redis no-requirepass, mysql skip-grant)
+#   T-21  writable SysV init scripts, inetd/xinetd config, and server binaries
+#   T-22  writable/replaceable programs of RUNNING processes (exe + interp script)
+#   T-23  session sockets (tmux server-access ACL)
+#   T-24  database trust (pg_hba trust, redis no-requirepass, mysql skip-grant)
 #
 # For each check and its distinct sub-vectors it:
 #   1. Plants the real misconfiguration (plus negative controls)
@@ -23,7 +23,7 @@
 # Never run on a workstation, production host, or WSL.
 #
 # Usage:
-#   sudo ./impacttest-ext.sh [/path/to/linumerator] [--only T-12,T-25,...] [--no-wait] [--no-revert]
+#   sudo ./impacttest-ext.sh [/path/to/linumerator] [--only T-12,T-22,...] [--no-wait] [--no-revert]
 #
 # Exit status:
 #   0  all executed SCAN and IMPACT checks passed (SKIPs allowed)
@@ -70,7 +70,7 @@ U_LOW=sext_low
 U_VIC=sext_vic
 U_MEM=sext_mem
 
-ALL_CHECKS="T-08,T-12,T-24,T-25,T-26,T-27"
+ALL_CHECKS="T-08,T-12,T-21,T-22,T-23,T-24"
 
 say() { printf '%s\n' "$*"; }
 hd()  { printf '\n==== %s ====\n' "$*"; }
@@ -595,8 +595,8 @@ time.sleep(86400)" </dev/null >/dev/null 2>&1 &
   fi
 fi
 
-# ==== PLANT T-24 ====
-if want T-24; then
+# ==== PLANT T-21 ====
+if want T-21; then
   # Facility directories (create if absent; track for zero-drift removal).
   [ -d /etc/init.d ]   || { mkdir -p /etc/init.d;   : > "$ROOT/.t24_made_initd"; }
   [ -d /etc/xinetd.d ] || { mkdir -p /etc/xinetd.d; : > "$ROOT/.t24_made_xinetdd"; }
@@ -611,7 +611,7 @@ if want T-24; then
 # Required-Stop:     $local_fs
 # Default-Start:     2 3 4 5
 # Default-Stop:      0 1 6
-# Short-Description: linumerator impact test T-24 svc (no native unit)
+# Short-Description: linumerator impact test T-21 svc (no native unit)
 ### END INIT INFO
 case "$1" in
   start) : stext_t24svc start ;;
@@ -629,14 +629,14 @@ EOF
 # Provides:          stext_t24nat
 # Default-Start:     2 3 4 5
 # Default-Stop:      0 1 6
-# Short-Description: linumerator impact test T-24 (shadowed by native unit)
+# Short-Description: linumerator impact test T-21 (shadowed by native unit)
 ### END INIT INFO
 exit 0
 EOF
     chown root:root /etc/init.d/stext_t24nat; chmod 0777 /etc/init.d/stext_t24nat
     cat > /etc/systemd/system/stext_t24nat.service <<'EOF'
 [Unit]
-Description=linumerator impact test T-24 native unit (shadows /etc/init.d/stext_t24nat)
+Description=linumerator impact test T-21 native unit (shadows /etc/init.d/stext_t24nat)
 [Service]
 Type=oneshot
 ExecStart=/bin/true
@@ -713,7 +713,7 @@ EOF
 
   backup_file /etc/xinetd.conf t24_xinetd_conf
   # includedir MUST be a top-level directive (NOT inside defaults{}) or xinetd — and
-  # the scanner (S-08 fix) — never reads /etc/xinetd.d, leaving T-24c/T-24d quiet (H-05).
+  # the scanner (S-08 fix) — never reads /etc/xinetd.d, leaving T-21c/T-21d quiet (H-05).
   cat > /etc/xinetd.conf <<'EOF'
 defaults
 {
@@ -743,8 +743,8 @@ EOF
   # only after a reload; refresh so the scanner sees a consistent generated view (H-05).
   [ "$HAS_SYSTEMD" -eq 1 ] && systemctl daemon-reload 2>/dev/null || true
 fi
-# ==== PLANT T-25 ====
-if want T-25; then
+# ==== PLANT T-22 ====
+if want T-22; then
   mkdir -p "$ROOT/t25"; chmod 0755 "$ROOT/t25"
   : > "$ROOT/t25_pids"
 
@@ -851,8 +851,8 @@ EOF
   done
 fi
 
-# ==== PLANT T-26 ====
-if want T-26; then
+# ==== PLANT T-23 ====
+if want T-23; then
   T26_DIR="$ROOT/t26"
   T26_TMUXDIR="$T26_DIR/tmux-0"
   T26_SOCK="$T26_TMUXDIR/default"
@@ -903,7 +903,7 @@ if want T-26; then
         T26_NOACL_OK=1
       fi
 
-      # T-26d fixture: a >=3.3 socket with a READ-ONLY (-r) grant to $U_LOW -> MEDIUM.
+      # T-23d fixture: a >=3.3 socket with a READ-ONLY (-r) grant to $U_LOW -> MEDIUM.
       tmux -S "$T26_SOCK_RO" new-session -d -s stext_t26_ro 'sleep 600' 2>/dev/null || true
       sleep 1
       chmod 0777 "$T26_SOCK_RO" 2>/dev/null || true
@@ -927,8 +927,8 @@ if want T-26; then
     fi
   fi
 fi
-# ==== PLANT T-27 ====
-if want T-27; then
+# ==== PLANT T-24 ====
+if want T-24; then
   T27_PG_RUNNING=0
   T27_REDIS_RUNNING=0
   T27_MYSQL_RUNNING=0
@@ -1421,61 +1421,61 @@ if want T-12; then
   fi
 fi
 
-# ==== VERIFY T-24 ====
-if want T-24; then
+# ==== VERIFY T-21 ====
+if want T-21; then
   if pgrep -x xinetd >/dev/null 2>&1; then XIN_RUN=1; xin_note="xinetd running"; else XIN_RUN=0; xin_note="inert/LOW (no xinetd running)"; fi
   # Assert the severity/inert wording that matches the live xinetd state (H-05):
   # LOW + "inert while no xinetd is running" when stopped, CRITICAL when running.
   t24_sev_ok() {  # t24_sev_ok <file>
     if [ "$XIN_RUN" -eq 1 ]; then
-      scan_has "$1" T-24 "severity: CRITICAL"
+      scan_has "$1" T-21 "severity: CRITICAL"
     else
-      scan_has "$1" T-24 "inert while no xinetd is running"
+      scan_has "$1" T-21 "inert while no xinetd is running"
     fi
   }
 
-  # T-24a: writable /etc/init.d script, no native unit, no rc S-link -> CRITICAL "not at boot"
+  # T-21a: writable /etc/init.d script, no native unit, no rc S-link -> CRITICAL "not at boot"
   s=FAIL; i=FAIL; n=""
-  if scan_has "$SCAN_ROOT" T-24 "/etc/init\.d/stext_t24svc is writable" && \
-     scan_has "$SCAN_ROOT" T-24 "runs as root when the service is started.*not at boot"; then
+  if scan_has "$SCAN_ROOT" T-21 "/etc/init\.d/stext_t24svc is writable" && \
+     scan_has "$SCAN_ROOT" T-21 "runs as root when the service is started.*not at boot"; then
     s=PASS
   else n="scan missing CRITICAL writable init.d (not at boot)"; fi
   as_user "$U_LOW" "printf '# STEXT_T24_SVC_MARK\n' >> /etc/init.d/stext_t24svc" 2>/dev/null || true
   if grep -q 'STEXT_T24_SVC_MARK' /etc/init.d/stext_t24svc 2>/dev/null; then
     i=PASS; n="${n:+$n; }low user appended to root init script (benign; service not started)"
   else n="${n:+$n; }low user could not write init script"; fi
-  record_result T-24 "T-24a writable init.d" "$s" "$i" "$n"
+  record_result T-21 "T-21a writable init.d" "$s" "$i" "$n"
 
-  # T-24b: NEGATIVE — init.d shadowed by native unit -> LOW (systemd only)
+  # T-21b: NEGATIVE — init.d shadowed by native unit -> LOW (systemd only)
   if [ "$HAS_SYSTEMD" -eq 1 ]; then
     s=FAIL; i=FAIL; n=""
-    if scan_has "$SCAN_ROOT" T-24 "native unit /etc/systemd/system/stext_t24nat\.service takes precedence"; then
+    if scan_has "$SCAN_ROOT" T-21 "native unit /etc/systemd/system/stext_t24nat\.service takes precedence"; then
       s=PASS
     else n="scan missing LOW native-unit-precedence finding"; fi
     as_user "$U_LOW" "printf '# STEXT_T24_NAT_MARK\n' >> /etc/init.d/stext_t24nat" 2>/dev/null || true
     if grep -q 'STEXT_T24_NAT_MARK' /etc/init.d/stext_t24nat 2>/dev/null; then
       i=PASS; n="${n:+$n; }write benign; native unit shadows script -> runs only via direct /etc/init.d call (LOW)"
     else n="${n:+$n; }low user could not write shadowed init script"; fi
-    record_result T-24 "T-24b neg native-unit LOW" "$s" "$i" "$n"
+    record_result T-21 "T-21b neg native-unit LOW" "$s" "$i" "$n"
   else
-    record_result T-24 "T-24b neg native-unit LOW" "SKIP" "SKIP" "no systemd (/run/systemd/system absent)"
+    record_result T-21 "T-21b neg native-unit LOW" "SKIP" "SKIP" "no systemd (/run/systemd/system absent)"
   fi
 
-  # T-24c: writable (0666) xinetd config, user = root -> reported (needs includedir)
+  # T-21c: writable (0666) xinetd config, user = root -> reported (needs includedir)
   s=FAIL; i=FAIL; n=""
-  if scan_has "$SCAN_ROOT" T-24 "/etc/xinetd\.d/stext_t24x is writable" && t24_sev_ok "$SCAN_ROOT"; then
+  if scan_has "$SCAN_ROOT" T-21 "/etc/xinetd\.d/stext_t24x is writable" && t24_sev_ok "$SCAN_ROOT"; then
     s=PASS
   else n="scan missing writable xinetd config or wrong inert/CRITICAL severity ($xin_note)"; fi
   as_user "$U_LOW" "printf '# STEXT_T24_X_MARK\n' >> /etc/xinetd.d/stext_t24x" 2>/dev/null || true
   if grep -q 'STEXT_T24_X_MARK' /etc/xinetd.d/stext_t24x 2>/dev/null; then
     i=PASS; n="${n:+$n; }low user wrote 0666 xinetd config (benign; $xin_note)"
   else n="${n:+$n; }low user could not write xinetd config"; fi
-  record_result T-24 "T-24c writable xinetd cfg" "$s" "$i" "$n"
+  record_result T-21 "T-21c writable xinetd cfg" "$s" "$i" "$n"
 
-  # T-24d: 0644 config, 0777 server binary behind "server =" -> server path reported
+  # T-21d: 0644 config, 0777 server binary behind "server =" -> server path reported
   s=FAIL; i=FAIL; n=""
-  if scan_has "$SCAN_ROOT" T-24 "handler\.sh is writable by any user" && \
-     scan_has "$SCAN_ROOT" T-24 "executed by xinetd service stext_t24srv" && \
+  if scan_has "$SCAN_ROOT" T-21 "handler\.sh is writable by any user" && \
+     scan_has "$SCAN_ROOT" T-21 "executed by xinetd service stext_t24srv" && \
      t24_sev_ok "$SCAN_ROOT"; then
     s=PASS
   else n="scan missing writable server binary behind 0644 config or wrong inert/CRITICAL severity ($xin_note)"; fi
@@ -1483,45 +1483,45 @@ if want T-24; then
   if grep -q 'STEXT_T24_SRV_MARK' "$ROOT/t24/handler.sh" 2>/dev/null; then
     i=PASS; n="${n:+$n; }low user wrote 0777 server script (config itself 0644; $xin_note)"
   else n="${n:+$n; }low user could not write server script"; fi
-  record_result T-24 "T-24d writable server bin" "$s" "$i" "$n"
+  record_result T-21 "T-21d writable server bin" "$s" "$i" "$n"
 
-  # T-24e: NEGATIVE — numeric user = VIC_UID owning its own server binary -> quiet
+  # T-21e: NEGATIVE — numeric user = VIC_UID owning its own server binary -> quiet
   s=FAIL; i=FAIL; n=""
-  if scan_lacks "$SCAN_ROOT" T-24 "vichandler" && scan_lacks "$SCAN_ROOT" T-24 "stext_t24num"; then
+  if scan_lacks "$SCAN_ROOT" T-21 "vichandler" && scan_lacks "$SCAN_ROOT" T-21 "stext_t24num"; then
     s=PASS
   else n="scan wrongly flagged victim-owned numeric-user server"; fi
   if [ "$(stat -c '%U' "$ROOT/t24/vichandler.sh" 2>/dev/null)" = "$U_VIC" ]; then
     i=PASS; n="${n:+$n; }user = $VIC_UID resolves to $U_VIC, who owns its server binary -> correctly quiet"
   else i=FAIL; n="${n:+$n; }vichandler.sh not owned by $U_VIC"; fi
-  record_result T-24 "T-24e neg numeric user" "$s" "$i" "$n"
+  record_result T-21 "T-21e neg numeric user" "$s" "$i" "$n"
 
-  # T-24f: NEGATIVE — service off via xinetd.conf defaults { disabled }, 0777 server -> quiet
+  # T-21f: NEGATIVE — service off via xinetd.conf defaults { disabled }, 0777 server -> quiet
   s=FAIL; i=FAIL; n=""
-  if scan_lacks "$SCAN_ROOT" T-24 "offhandler" && scan_lacks "$SCAN_ROOT" T-24 "stext_t24off"; then
+  if scan_lacks "$SCAN_ROOT" T-21 "offhandler" && scan_lacks "$SCAN_ROOT" T-21 "stext_t24off"; then
     s=PASS
   else n="scan wrongly flagged defaults-disabled service"; fi
   if [ "$(stat -c '%a' "$ROOT/t24/offhandler.sh" 2>/dev/null)" = "777" ]; then
     i=PASS; n="${n:+$n; }0777 server disabled via xinetd.conf defaults { disabled } -> correctly quiet"
   else i=FAIL; n="${n:+$n; }offhandler.sh not 0777 as planted"; fi
-  record_result T-24 "T-24f neg defaults disabled" "$s" "$i" "$n"
+  record_result T-21 "T-21f neg defaults disabled" "$s" "$i" "$n"
 
-  # T-24g: NEGATIVE — inetd.conf absolute argv[0] decoy is argv0, not the script -> quiet
+  # T-21g: NEGATIVE — inetd.conf absolute argv[0] decoy is argv0, not the script -> quiet
   s=FAIL; i=FAIL; n=""
-  if scan_lacks "$SCAN_ROOT" T-24 "stext_decoy"; then s=PASS; else n="scan wrongly flagged argv[0] decoy"; fi
+  if scan_lacks "$SCAN_ROOT" T-21 "stext_decoy"; then s=PASS; else n="scan wrongly flagged argv[0] decoy"; fi
   if [ "$(stat -c '%a' /opt/stext_decoy 2>/dev/null)" = "777" ]; then
     i=PASS; n="${n:+$n; }0777 /opt/stext_decoy is argv[0] (dropped), not the server's script arg -> correctly quiet"
   else i=FAIL; n="${n:+$n; }/opt/stext_decoy not 0777 as planted"; fi
-  record_result T-24 "T-24g neg argv0 decoy" "$s" "$i" "$n"
+  record_result T-21 "T-21g neg argv0 decoy" "$s" "$i" "$n"
 
-  # T-24h: NEGATIVE — inetd interpreter server whose script arg is /dev/stdin must
+  # T-21h: NEGATIVE — inetd interpreter server whose script arg is /dev/stdin must
   # never be treated as a writable script.
   # EXPECT: depends on the S-01 /dev/* /proc/* target-path guard.
   s=FAIL; i=PASS; n="/dev/stdin is not a real script target -> correctly quiet"
-  if scan_lacks "$SCAN_ROOT" T-24 "/dev/stdin"; then s=PASS; else n="scan wrongly flagged the /dev/stdin inetd server arg"; fi
-  record_result T-24 "T-24h neg /dev/stdin arg" "$s" "$i" "$n"
+  if scan_lacks "$SCAN_ROOT" T-21 "/dev/stdin"; then s=PASS; else n="scan wrongly flagged the /dev/stdin inetd server arg"; fi
+  record_result T-21 "T-21h neg /dev/stdin arg" "$s" "$i" "$n"
 fi
-# ==== VERIFY T-25 ====
-if want T-25; then
+# ==== VERIFY T-22 ====
+if want T-22; then
   T25_1_BIN="$ROOT/t25/agentd"
   T25_2_SCRIPT="$ROOT/t25/job.py"
   T25_3_DECOY="$ROOT/t25/neg3/job.sh"
@@ -1532,16 +1532,16 @@ if want T-25; then
   p1="$(cat "$MARKERS/t25_1.pid" 2>/dev/null || true)"
   if [ -n "$p1" ] && kill -0 "$p1" 2>/dev/null; then
     s=FAIL; i=FAIL; n=""
-    if scan_has "$SCAN_ROOT" T-25 "t25/agentd is writable by" && \
-       scan_has "$SCAN_ROOT" T-25 "executable of running process agentd.*running as root"; then
+    if scan_has "$SCAN_ROOT" T-22 "t25/agentd is writable by" && \
+       scan_has "$SCAN_ROOT" T-22 "executable of running process agentd.*running as root"; then
       s=PASS
     else n="scan missing writable root agentd binary"; fi
     if as_user "$U_LOW" "test -w '$T25_1_BIN'"; then
       i=PASS; n="${n:+$n; }low user can write the running root binary (in-place overwrite ETXTBSY until it is stopped/restarted)"
     else n="${n:+$n; }low user cannot write root binary"; fi
-    record_result T-25 "T-25.1 writable root bin" "$s" "$i" "$n"
+    record_result T-22 "T-22.1 writable root bin" "$s" "$i" "$n"
   else
-    record_result T-25 "T-25.1 writable root bin" "SKIP" "SKIP" "root daemon process not running"
+    record_result T-22 "T-22.1 writable root bin" "SKIP" "SKIP" "root daemon process not running"
   fi
 
   # --- Case 2: writable interpreter script run by root -> root ---------------
@@ -1549,121 +1549,121 @@ if want T-25; then
     p2="$(cat "$MARKERS/t25_2.pid" 2>/dev/null || true)"
     if [ -n "$p2" ] && kill -0 "$p2" 2>/dev/null; then
       s=FAIL; i=FAIL; n=""
-      if scan_has "$SCAN_ROOT" T-25 "t25/job\.py is writable by" && \
-         scan_has "$SCAN_ROOT" T-25 "interpreter script of running process .*running as root"; then
+      if scan_has "$SCAN_ROOT" T-22 "t25/job\.py is writable by" && \
+         scan_has "$SCAN_ROOT" T-22 "interpreter script of running process .*running as root"; then
         s=PASS
       else n="scan missing writable root interpreter script"; fi
       if as_user "$U_LOW" "printf '# stext_t25 low append\n' >> '$T25_2_SCRIPT'" 2>/dev/null && \
          grep -q 'stext_t25 low append' "$T25_2_SCRIPT"; then
         i=PASS; n="${n:+$n; }low user appended to 0666 root script (runs as root on next invocation)"
       else n="${n:+$n; }low user could not append to script"; fi
-      record_result T-25 "T-25.2 writable root script" "$s" "$i" "$n"
+      record_result T-22 "T-22.2 writable root script" "$s" "$i" "$n"
     else
-      record_result T-25 "T-25.2 writable root script" "SKIP" "SKIP" "python3 job process not running"
+      record_result T-22 "T-22.2 writable root script" "SKIP" "SKIP" "python3 job process not running"
     fi
   else
-    record_result T-25 "T-25.2 writable root script" "SKIP" "SKIP" "python3 unavailable"
+    record_result T-22 "T-22.2 writable root script" "SKIP" "SKIP" "python3 unavailable"
   fi
 
   # --- Case 3: NEGATIVE inline-code decoy ------------------------------------
   s=FAIL; i=PASS; n=""
-  if scan_lacks "$SCAN_ROOT" T-25 "neg3/job\.sh"; then s=PASS; n="inline bash -c decoy not treated as script"; else n="scan wrongly flagged inline-code decoy"; fi
+  if scan_lacks "$SCAN_ROOT" T-22 "neg3/job\.sh"; then s=PASS; n="inline bash -c decoy not treated as script"; else n="scan wrongly flagged inline-code decoy"; fi
   if as_user "$U_LOW" "test -w '$T25_3_DECOY'"; then
     n="${n}; decoy is writable (0666) yet correctly ignored"
   else i=FAIL; n="${n}; decoy unexpectedly not writable (weak negative)"; fi
-  record_result T-25 "T-25.3 neg inline-code" "$s" "$i" "$n"
+  record_result T-22 "T-22.3 neg inline-code" "$s" "$i" "$n"
 
   # --- Case 4: NEGATIVE PrivateTmp / separate mount namespace ----------------
   if command -v unshare >/dev/null 2>&1; then
     p4="$(cat "$MARKERS/t25_4.pid" 2>/dev/null || true)"
     if [ -n "$p4" ] && kill -0 "$p4" 2>/dev/null; then
       s=FAIL; i=FAIL; n=""
-      scan_lacks "$SCAN_ROOT" T-25 "stext_t25_ns\.sh" && s=PASS || n="scan wrongly reported host /tmp decoy of other-mount-ns process"
+      scan_lacks "$SCAN_ROOT" T-22 "stext_t25_ns\.sh" && s=PASS || n="scan wrongly reported host /tmp decoy of other-mount-ns process"
       own_ns="$(readlink /proc/self/ns/mnt 2>/dev/null || true)"
       proc_ns="$(readlink "/proc/$p4/ns/mnt" 2>/dev/null || true)"
       if [ -n "$proc_ns" ] && [ "$own_ns" != "$proc_ns" ] && as_user "$U_LOW" "test -w '$T25_4_DECOY'"; then
         i=PASS; n="${n:+$n; }process in separate mount ns; writable host decoy is not its file, correctly suppressed"
       else n="${n:+$n; }could not confirm separate mount ns / writable host decoy"; fi
-      record_result T-25 "T-25.4 neg PrivateTmp ns" "$s" "$i" "$n"
+      record_result T-22 "T-22.4 neg PrivateTmp ns" "$s" "$i" "$n"
     else
-      record_result T-25 "T-25.4 neg PrivateTmp ns" "SKIP" "SKIP" "mount-ns process not running"
+      record_result T-22 "T-22.4 neg PrivateTmp ns" "SKIP" "SKIP" "mount-ns process not running"
     fi
   else
-    record_result T-25 "T-25.4 neg PrivateTmp ns" "SKIP" "SKIP" "unshare unavailable"
+    record_result T-22 "T-22.4 neg PrivateTmp ns" "SKIP" "SKIP" "unshare unavailable"
   fi
 
   # --- Case 5: NEGATIVE (deleted) exe ----------------------------------------
   p5="$(cat "$MARKERS/t25_5.pid" 2>/dev/null || true)"
   if [ -n "$p5" ] && kill -0 "$p5" 2>/dev/null; then
     s=FAIL; i=FAIL; n=""
-    scan_lacks "$SCAN_ROOT" T-25 "stext_t25_deleted" && s=PASS || n="scan wrongly reported unlinked (deleted) exe"
+    scan_lacks "$SCAN_ROOT" T-22 "stext_t25_deleted" && s=PASS || n="scan wrongly reported unlinked (deleted) exe"
     link="$(readlink "/proc/$p5/exe" 2>/dev/null || true)"
     case "$link" in
       *" (deleted)") i=PASS; n="${n:+$n; }exe link marked (deleted); correctly skipped" ;;
       *) n="${n:+$n; }exe link not marked deleted: ${link:-<none>}" ;;
     esac
-    record_result T-25 "T-25.5 neg deleted exe" "$s" "$i" "$n"
+    record_result T-22 "T-22.5 neg deleted exe" "$s" "$i" "$n"
   else
-    record_result T-25 "T-25.5 neg deleted exe" "SKIP" "SKIP" "deleted-exe process not running"
+    record_result T-22 "T-22.5 neg deleted exe" "SKIP" "SKIP" "deleted-exe process not running"
   fi
 
   # --- Case 6: non-root process writable script -> that user (HIGH) ----------
   p6="$(cat "$MARKERS/t25_6.pid" 2>/dev/null || true)"
   if [ -n "$p6" ] && kill -0 "$p6" 2>/dev/null; then
     s=FAIL; i=FAIL; n=""
-    if scan_has "$SCAN_ROOT" T-25 "t25/vicjob\.sh is writable by" && \
-       scan_has "$SCAN_ROOT" T-25 "interpreter script of running process .*running as $U_VIC" && \
-       scan_has "$SCAN_ROOT" T-25 "-> $U_VIC"; then
+    if scan_has "$SCAN_ROOT" T-22 "t25/vicjob\.sh is writable by" && \
+       scan_has "$SCAN_ROOT" T-22 "interpreter script of running process .*running as $U_VIC" && \
+       scan_has "$SCAN_ROOT" T-22 "-> $U_VIC"; then
       s=PASS
     else n="scan missing writable script -> $U_VIC (HIGH)"; fi
     if as_user "$U_LOW" "printf '# stext_t25 low append\n' >> '$T25_6_SCRIPT'" 2>/dev/null && \
        grep -q 'stext_t25 low append' "$T25_6_SCRIPT"; then
       i=PASS; n="${n:+$n; }low user appended to 0666 script (runs as $U_VIC, not root)"
     else n="${n:+$n; }low user could not append to script"; fi
-    record_result T-25 "T-25.6 non-root -> $U_VIC" "$s" "$i" "$n"
+    record_result T-22 "T-22.6 non-root -> $U_VIC" "$s" "$i" "$n"
   else
-    record_result T-25 "T-25.6 non-root -> $U_VIC" "SKIP" "SKIP" "non-root process not running"
+    record_result T-22 "T-22.6 non-root -> $U_VIC" "SKIP" "SKIP" "non-root process not running"
   fi
 
   # --- Case 7: replaceable binary in a 0777 NON-STICKY dir -> CRITICAL (H-07) --
   p7="$(cat "$MARKERS/t25_7.pid" 2>/dev/null || true)"
   if [ -n "$p7" ] && kill -0 "$p7" 2>/dev/null; then
     s=FAIL; i=FAIL; n=""
-    if scan_has "$SCAN_ROOT" T-25 "repl7/agentd7 sits in directory $ROOT/t25/repl7"; then s=PASS; else n="scan missing replaceable root bin in 0777 dir"; fi
+    if scan_has "$SCAN_ROOT" T-22 "repl7/agentd7 sits in directory $ROOT/t25/repl7"; then s=PASS; else n="scan missing replaceable root bin in 0777 dir"; fi
     if as_user "$U_LOW" "test -w '$ROOT/t25/repl7'"; then
       i=PASS; n="${n:+$n; }low user can rename/replace the running root binary via its 0777 dir"
     else n="${n:+$n; }low user cannot write the 0777 dir"; fi
-    record_result T-25 "T-25.7 replaceable 0777 dir" "$s" "$i" "$n"
+    record_result T-22 "T-22.7 replaceable 0777 dir" "$s" "$i" "$n"
   else
-    record_result T-25 "T-25.7 replaceable 0777 dir" "SKIP" "SKIP" "replaceable-dir process not running"
+    record_result T-22 "T-22.7 replaceable 0777 dir" "SKIP" "SKIP" "replaceable-dir process not running"
   fi
 
   # --- Case 8: NEGATIVE replaceable binary in a 1777 STICKY root dir -> quiet --
   p8="$(cat "$MARKERS/t25_8.pid" 2>/dev/null || true)"
   if [ -n "$p8" ] && kill -0 "$p8" 2>/dev/null; then
     s=FAIL; i=PASS; n=""
-    if scan_lacks "$SCAN_ROOT" T-25 "sticky8"; then s=PASS; else n="scan wrongly flagged a binary in a 1777 root-owned sticky dir"; fi
+    if scan_lacks "$SCAN_ROOT" T-22 "sticky8"; then s=PASS; else n="scan wrongly flagged a binary in a 1777 root-owned sticky dir"; fi
     if ! as_user "$U_LOW" "mv '$ROOT/t25/sticky8/agentd8' '$ROOT/t25/sticky8/x'" >/dev/null 2>&1; then
       n="${n:-sticky bit blocks $U_LOW from replacing the root binary -> correctly quiet}"
     else
       as_user "$U_LOW" "mv '$ROOT/t25/sticky8/x' '$ROOT/t25/sticky8/agentd8'" >/dev/null 2>&1 || true
       i=FAIL; n="${n:+$n; }low user unexpectedly renamed a file in the sticky dir"
     fi
-    record_result T-25 "T-25.8 neg 1777 sticky dir" "$s" "$i" "$n"
+    record_result T-22 "T-22.8 neg 1777 sticky dir" "$s" "$i" "$n"
   else
-    record_result T-25 "T-25.8 neg 1777 sticky dir" "SKIP" "SKIP" "sticky-dir process not running"
+    record_result T-22 "T-22.8 neg 1777 sticky dir" "SKIP" "SKIP" "sticky-dir process not running"
   fi
 fi
 
-# ==== VERIFY T-26 ====
-if want T-26; then
+# ==== VERIFY T-23 ====
+if want T-23; then
   if [ "$T26_TMUX_OK" -eq 1 ]; then
     s=FAIL; i=FAIL; n=""
     # CRITICAL — a >=3.3 (W) grant to $U_LOW, or a <3.3 connectable 0777 socket — and
     # NOT the LOW "unconfirmed" line (H-03).
-    if scan_has "$SCAN_ROOT" T-26 "tmux-0/default is a live tmux session socket" && \
-       scan_has "$SCAN_ROOT" T-26 "severity: CRITICAL" && \
-       scan_lacks "$SCAN_ROOT" T-26 "unconfirmed"; then
+    if scan_has "$SCAN_ROOT" T-23 "tmux-0/default is a live tmux session socket" && \
+       scan_has "$SCAN_ROOT" T-23 "severity: CRITICAL" && \
+       scan_lacks "$SCAN_ROOT" T-23 "unconfirmed"; then
       s=PASS
     else n="scan missing CRITICAL connectable root tmux socket (or reported unconfirmed)"; fi
     # IMPACT: $U_LOW drives ROOT's tmux server to run a command as uid 0 via run-shell
@@ -1677,14 +1677,14 @@ if want T-26; then
     else
       n="${n:+$n; }run-shell did not execute as uid 0 (marker='$(cat "$MARKERS/t26_uid" 2>/dev/null)')"
     fi
-    record_result T-26 "T-26a root tmux socket" "$s" "$i" "$n"
+    record_result T-23 "T-23a root tmux socket" "$s" "$i" "$n"
   else
-    record_result T-26 "T-26a root tmux socket" "SKIP" "SKIP" "tmux not installed or server failed to start"
+    record_result T-23 "T-23a root tmux socket" "SKIP" "SKIP" "tmux not installed or server failed to start"
   fi
 
   if [ "$T26_AGENT_OK" -eq 1 ]; then
     s=FAIL; i=SKIP; n=""
-    if scan_lacks "$SCAN_ROOT" T-26 "stext_t26_agent"; then s=PASS; else n="scan wrongly reported the ssh-agent socket"; fi
+    if scan_lacks "$SCAN_ROOT" T-23 "stext_t26_agent"; then s=PASS; else n="scan wrongly reported the ssh-agent socket"; fi
     if command -v ssh-add >/dev/null 2>&1; then
       _o="$(as_user "$U_LOW" "SSH_AUTH_SOCK='$T26_AGENT_SOCK' ssh-add -l 2>&1" || true)"
       if printf '%s' "$_o" | grep -qiE 'error connecting|communication|refused|permission denied'; then
@@ -1695,16 +1695,16 @@ if want T-26; then
         i=SKIP; n="${n:+$n; }ssh-add result inconclusive: $_o"
       fi
     else
-      n="${n:+$n; }negative control; ssh-agent refuses other uids (T-26 doc); ssh-add unavailable to confirm"
+      n="${n:+$n; }negative control; ssh-agent refuses other uids (T-23 doc); ssh-add unavailable to confirm"
     fi
-    record_result T-26 "T-26b neg ssh-agent" "$s" "$i" "$n"
+    record_result T-23 "T-23b neg ssh-agent" "$s" "$i" "$n"
   else
-    record_result T-26 "T-26b neg ssh-agent" "SKIP" "SKIP" "ssh-agent unavailable"
+    record_result T-23 "T-23b neg ssh-agent" "SKIP" "SKIP" "ssh-agent unavailable"
   fi
 
   if [ "$T26_NOACL_OK" -eq 1 ]; then
     s=FAIL; i=FAIL; n=""
-    if scan_lacks "$SCAN_ROOT" T-26 "tmux-0/noacl"; then s=PASS; else n="scan wrongly reported ungranted >=3.3 socket"; fi
+    if scan_lacks "$SCAN_ROOT" T-23 "tmux-0/noacl"; then s=PASS; else n="scan wrongly reported ungranted >=3.3 socket"; fi
     # tmux 3.3a prints "access not allowed" but still EXITS 0 on an ACL refusal, so
     # key on the output (session name listed or not), never on the exit status.
     _o="$(as_user "$U_LOW" "tmux -S '$T26_SOCK_NOACL' list-sessions" 2>&1 || true)"
@@ -1715,17 +1715,17 @@ if want T-26; then
     else
       i=SKIP; n="${n:+$n; }ungranted client result inconclusive: $_o"
     fi
-    record_result T-26 "T-26c neg >=3.3 no ACL" "$s" "$i" "$n"
+    record_result T-23 "T-23c neg >=3.3 no ACL" "$s" "$i" "$n"
   else
-    record_result T-26 "T-26c neg >=3.3 no ACL" "SKIP" "SKIP" "tmux < 3.3 or unavailable (socket-only takeover applies)"
+    record_result T-23 "T-23c neg >=3.3 no ACL" "SKIP" "SKIP" "tmux < 3.3 or unavailable (socket-only takeover applies)"
   fi
 
-  # T-26d: a >=3.3 READ-ONLY (-r) grant -> MEDIUM (watch only), never CRITICAL (H-03).
+  # T-23d: a >=3.3 READ-ONLY (-r) grant -> MEDIUM (watch only), never CRITICAL (H-03).
   if [ "$T26_RO_OK" -eq 1 ]; then
     s=FAIL; i=FAIL; n=""
-    if scan_has "$SCAN_ROOT" T-26 "tmux-0/roacl is a live tmux session socket" && \
-       scan_has "$SCAN_ROOT" T-26 "read-only" && \
-       scan_has "$SCAN_ROOT" T-26 "severity: MEDIUM"; then
+    if scan_has "$SCAN_ROOT" T-23 "tmux-0/roacl is a live tmux session socket" && \
+       scan_has "$SCAN_ROOT" T-23 "read-only" && \
+       scan_has "$SCAN_ROOT" T-23 "severity: MEDIUM"; then
       s=PASS
     else n="scan missing MEDIUM read-only tmux grant"; fi
     # IMPACT: a read-only client lists sessions but run-shell is refused ("client is
@@ -1745,62 +1745,62 @@ if want T-26; then
       i=FAIL; n="${n:+$n; }read-only ACL behaviour unexpected (ls='$_o', marker='$(cat "$MARKERS/t26_ro_uid" 2>/dev/null)')"
     fi
     rm -f "$MARKERS/t26_ro_uid"
-    record_result T-26 "T-26d read-only grant" "$s" "$i" "$n"
+    record_result T-23 "T-23d read-only grant" "$s" "$i" "$n"
   else
-    record_result T-26 "T-26d read-only grant" "SKIP" "SKIP" "tmux < 3.3 or unavailable (no server-access ACL)"
+    record_result T-23 "T-23d read-only grant" "SKIP" "SKIP" "tmux < 3.3 or unavailable (no server-access ACL)"
   fi
 fi
-# ==== VERIFY T-27 ====
-if want T-27; then
+# ==== VERIFY T-24 ====
+if want T-24; then
   # H-02: a running DB daemon (detected host-wide) does not read our fixture paths, so
   # probing it would be meaningless and yield false IMPACT=FAIL. When a daemon runs we
   # SKIP the IMPACT with a reason; when none runs we assert the LOW/inert severity.
   s=FAIL; i=SKIP; n=""
-  if scan_has "$SCAN_ROOT" T-27 "stext_t27/main/pg_hba\.conf has a reachable passwordless trust"; then
+  if scan_has "$SCAN_ROOT" T-24 "stext_t27/main/pg_hba\.conf has a reachable passwordless trust"; then
     if [ "$T27_PG_RUNNING" -eq 1 ]; then
       s=PASS; n="a PostgreSQL server is running; not probing it with a fixture it does not load (H-02)"
-    elif scan_has "$SCAN_ROOT" T-27 "inert while no PostgreSQL server is running"; then
+    elif scan_has "$SCAN_ROOT" T-24 "inert while no PostgreSQL server is running"; then
       s=PASS; n="config-only; no live PostgreSQL -> LOW/inert"
     else
       n="pg_hba trust reported but not LOW/inert while no PostgreSQL runs"
     fi
   else n="scan missing pg_hba trust rule"; fi
-  record_result T-27 "T-27a pg_hba trust" "$s" "$i" "$n"
+  record_result T-24 "T-24a pg_hba trust" "$s" "$i" "$n"
 
   s=FAIL; i=SKIP; n=""
-  if scan_has "$SCAN_ROOT" T-27 "/etc/redis/redis\.conf leaves the default user enabled with no password"; then
+  if scan_has "$SCAN_ROOT" T-24 "/etc/redis/redis\.conf leaves the default user enabled with no password"; then
     if [ "$T27_REDIS_RUNNING" -eq 1 ]; then
       s=PASS; n="a redis/valkey server is running; not probing it with a fixture it does not load (H-02)"
-    elif scan_has "$SCAN_ROOT" T-27 "inert while no redis-server/valkey-server is running"; then
+    elif scan_has "$SCAN_ROOT" T-24 "inert while no redis-server/valkey-server is running"; then
       s=PASS; n="config-only; no live redis-server/valkey-server -> LOW/inert"
     else
       n="redis nopass reported but not LOW/inert while no redis/valkey runs"
     fi
   else n="scan missing redis nopass default user"; fi
-  record_result T-27 "T-27b redis nopass" "$s" "$i" "$n"
+  record_result T-24 "T-24b redis nopass" "$s" "$i" "$n"
 
   s=FAIL; i=SKIP; n=""
-  if scan_has "$SCAN_ROOT" T-27 "stext_t27\.cnf enables skip-grant-tables"; then
+  if scan_has "$SCAN_ROOT" T-24 "stext_t27\.cnf enables skip-grant-tables"; then
     if [ "$T27_MYSQL_RUNNING" -eq 1 ]; then
       s=PASS; n="a mysqld/mariadbd server is running; not probing it with a fixture it does not load (H-02)"
-    elif scan_has "$SCAN_ROOT" T-27 "inert while no mysqld/mariadbd is running"; then
+    elif scan_has "$SCAN_ROOT" T-24 "inert while no mysqld/mariadbd is running"; then
       s=PASS; n="config-only; no live mysqld/mariadbd -> LOW/inert"
     else
       n="skip-grant-tables reported but not LOW/inert while no mysqld/mariadbd runs"
     fi
   else n="scan missing mysql skip-grant-tables (is /etc/my.cnf !includedir present?)"; fi
-  record_result T-27 "T-27c mysql skip-grant" "$s" "$i" "$n"
+  record_result T-24 "T-24c mysql skip-grant" "$s" "$i" "$n"
 
   s=FAIL; i=SKIP; n="negative control; scram/peer pg_hba carries no passwordless trust"
   # Key the negative strictly on the neg fixture PATH. A bare "scram-sha-256" match
-  # collides with T-27a's own abuse line ("replace 'trust' with 'scram-sha-256'"),
-  # which lives in the same T-27 section (H-09).
-  if scan_lacks "$SCAN_ROOT" T-27 "stext_t27/neg"; then
+  # collides with T-24a's own abuse line ("replace 'trust' with 'scram-sha-256'"),
+  # which lives in the same T-24 section (H-09).
+  if scan_lacks "$SCAN_ROOT" T-24 "stext_t27/neg"; then
     s=PASS
   else
     n="scan wrongly flagged the non-trust neg pg_hba fixture"
   fi
-  record_result T-27 "T-27d neg no-trust pg_hba" "$s" "$i" "$n"
+  record_result T-24 "T-24d neg no-trust pg_hba" "$s" "$i" "$n"
 fi
 
 # =============================================================================
@@ -1808,62 +1808,62 @@ fi
 # =============================================================================
 hd "PHASE 3b — Low-priv scan assertions"
 
-if want T-25; then
+if want T-22; then
   # S-01: a root process's /dev/fd/* interpreter target is never reported — this was a
   # low-priv-only FP, so assert quiet in BOTH scans.
   # EXPECT: depends on the S-01 /dev/fd//proc target-path guard.
   if [ -f "$MARKERS/t25_s01.pid" ] && kill -0 "$(cat "$MARKERS/t25_s01.pid" 2>/dev/null)" 2>/dev/null; then
     s=FAIL; i=PASS; n="root bash /dev/fd/3: /dev/fd target never reported (S-01)"
-    if scan_lacks "$SCAN_ROOT" T-25 "/dev/fd/" && scan_lacks "$SCAN_LOW" T-25 "/dev/fd/"; then s=PASS; else n="scan flagged a /dev/fd interpreter target (root or low)"; fi
-    record_result T-25 "T-25.S01 neg /dev/fd" "$s" "$i" "$n"
+    if scan_lacks "$SCAN_ROOT" T-22 "/dev/fd/" && scan_lacks "$SCAN_LOW" T-22 "/dev/fd/"; then s=PASS; else n="scan flagged a /dev/fd interpreter target (root or low)"; fi
+    record_result T-22 "T-22.S01 neg /dev/fd" "$s" "$i" "$n"
   else
-    record_result T-25 "T-25.S01 neg /dev/fd" "SKIP" "SKIP" "bash /dev/fd/3 process not running"
+    record_result T-22 "T-22.S01 neg /dev/fd" "SKIP" "SKIP" "bash /dev/fd/3 process not running"
   fi
 
   # S-02: python3 -c<attached> + a 0666 data-file arg; the data file is never a script.
   # EXPECT: depends on the S-02 attached/clustered inline-flag fix.
   if [ -f "$MARKERS/t25_s02.pid" ] && kill -0 "$(cat "$MARKERS/t25_s02.pid" 2>/dev/null)" 2>/dev/null; then
     s=FAIL; i=PASS; n="python3 -c inline + data.log: data arg never a script (S-02)"
-    if scan_lacks "$SCAN_ROOT" T-25 "t25/data\.log" && scan_lacks "$SCAN_LOW" T-25 "t25/data\.log"; then s=PASS; else n="scan flagged the python -c data-file arg (root or low)"; fi
-    record_result T-25 "T-25.S02 neg -c data arg" "$s" "$i" "$n"
+    if scan_lacks "$SCAN_ROOT" T-22 "t25/data\.log" && scan_lacks "$SCAN_LOW" T-22 "t25/data\.log"; then s=PASS; else n="scan flagged the python -c data-file arg (root or low)"; fi
+    record_result T-22 "T-22.S02 neg -c data arg" "$s" "$i" "$n"
   else
-    record_result T-25 "T-25.S02 neg -c data arg" "SKIP" "SKIP" "python3 -c data-arg process not running"
+    record_result T-22 "T-22.S02 neg -c data arg" "SKIP" "SKIP" "python3 -c data-arg process not running"
   fi
 
-  # T-25.1 low-priv parity: a writable root daemon binary is reported in SCAN_LOW too
+  # T-22.1 low-priv parity: a writable root daemon binary is reported in SCAN_LOW too
   # (low-priv sees the root exe via argv[0], and the launcher execs it by absolute path).
   p1="$(cat "$MARKERS/t25_1.pid" 2>/dev/null || true)"
   if [ -n "$p1" ] && kill -0 "$p1" 2>/dev/null; then
     s=FAIL; i=SKIP; n="writable root bin reported in SCAN_LOW too (L-05 parity)"
-    if scan_has "$SCAN_LOW" T-25 "t25/agentd is writable by"; then s=PASS; else n="low-priv scan missed the writable root agentd binary"; fi
-    record_result T-25 "T-25.1 writable root bin (low)" "$s" "$i" "$n"
+    if scan_has "$SCAN_LOW" T-22 "t25/agentd is writable by"; then s=PASS; else n="low-priv scan missed the writable root agentd binary"; fi
+    record_result T-22 "T-22.1 writable root bin (low)" "$s" "$i" "$n"
   else
-    record_result T-25 "T-25.1 writable root bin (low)" "SKIP" "SKIP" "root daemon process not running"
+    record_result T-22 "T-22.1 writable root bin (low)" "SKIP" "SKIP" "root daemon process not running"
   fi
 fi
 
-if want T-27; then
+if want T-24; then
   # The planted DB configs are world-readable (0644), so the low-priv scan reports the
   # same three findings as root.
   s=FAIL; i=SKIP; n="world-readable DB configs match in SCAN_LOW"
-  if scan_has "$SCAN_LOW" T-27 "stext_t27/main/pg_hba\.conf has a reachable passwordless trust" && \
-     scan_has "$SCAN_LOW" T-27 "/etc/redis/redis\.conf leaves the default user enabled" && \
-     scan_has "$SCAN_LOW" T-27 "stext_t27\.cnf enables skip-grant-tables"; then
+  if scan_has "$SCAN_LOW" T-24 "stext_t27/main/pg_hba\.conf has a reachable passwordless trust" && \
+     scan_has "$SCAN_LOW" T-24 "/etc/redis/redis\.conf leaves the default user enabled" && \
+     scan_has "$SCAN_LOW" T-24 "stext_t27\.cnf enables skip-grant-tables"; then
     s=PASS
-  else n="low-priv scan missed one of the world-readable T-27 configs"; fi
-  record_result T-27 "T-27 low-priv configs" "$s" "$i" "$n"
+  else n="low-priv scan missed one of the world-readable T-24 configs"; fi
+  record_result T-24 "T-24 low-priv configs" "$s" "$i" "$n"
 fi
 
-if want T-26 && [ "${T26_TMUX_OK:-0}" -eq 1 ] && [ "${T26_TMUX_GE33:-0}" -eq 1 ]; then
+if want T-23 && [ "${T26_TMUX_OK:-0}" -eq 1 ] && [ "${T26_TMUX_GE33:-0}" -eq 1 ]; then
   # L-01: on tmux >= 3.3 a non-root scan cannot read the server ACL (runuser refuses),
   # so the (W)-granted root socket degrades to LOW/unconfirmed in SCAN_LOW. This is the
   # documented low-priv difference, asserted here rather than treated as a bug.
   s=FAIL; i=SKIP; n="tmux >=3.3 low-priv: ACL unreadable -> LOW unconfirmed (L-01)"
-  if scan_has "$SCAN_LOW" T-26 "tmux-0/default is a live tmux session socket" && \
-     scan_has "$SCAN_LOW" T-26 "unconfirmed"; then
+  if scan_has "$SCAN_LOW" T-23 "tmux-0/default is a live tmux session socket" && \
+     scan_has "$SCAN_LOW" T-23 "unconfirmed"; then
     s=PASS
   else n="low-priv tmux socket not reported LOW/unconfirmed as documented"; fi
-  record_result T-26 "T-26 low-priv unconfirmed" "$s" "$i" "$n"
+  record_result T-23 "T-23 low-priv unconfirmed" "$s" "$i" "$n"
 fi
 
 # =============================================================================
@@ -1979,8 +1979,8 @@ if want T-12; then
   rm -f "$ROOT"/stext_t12_* 2>/dev/null || true
   rm -f "$LOGDIR"/stext_t12_*.txt 2>/dev/null || true
 fi
-# ==== REVERT T-24 ====
-if want T-24; then
+# ==== REVERT T-21 ====
+if want T-21; then
   rm -f /etc/init.d/stext_t24svc /etc/init.d/stext_t24nat
   rm -f /etc/systemd/system/stext_t24nat.service
   rm -f /etc/xinetd.d/stext_t24x /etc/xinetd.d/stext_t24srv \
@@ -1993,8 +1993,8 @@ if want T-24; then
   [ -e "$ROOT/.t24_made_initd" ]   && rmdir /etc/init.d   2>/dev/null || true
   [ "$HAS_SYSTEMD" -eq 1 ] && systemctl daemon-reload 2>/dev/null || true
 fi
-# ==== REVERT T-25 ====
-if want T-25; then
+# ==== REVERT T-22 ====
+if want T-22; then
   # Kill planted helpers by recorded PID (process-group kill: setsid made each a
   # session leader, so this also reaps their sleep children — zero orphans).
   if [ -f "$ROOT/t25_pids" ]; then
@@ -2027,8 +2027,8 @@ if want T-25; then
   rm -f "$ROOT/t25_pids"
   rm -rf "$ROOT/t25"
 fi
-# ==== REVERT T-26 ====
-if want T-26; then
+# ==== REVERT T-23 ====
+if want T-23; then
   if command -v tmux >/dev/null 2>&1; then
     [ -S "${T26_SOCK:-}" ] && tmux -S "$T26_SOCK" kill-server 2>/dev/null || true
     [ -S "${T26_SOCK_NOACL:-}" ] && tmux -S "$T26_SOCK_NOACL" kill-server 2>/dev/null || true
@@ -2043,8 +2043,8 @@ if want T-26; then
   rm -rf "${T26_DIR:-$ROOT/t26}" "${T26_AGENT_DIR:-$ROOT/t26_agent}"
   rm -f "$ROOT/.t26_agent_pid"
 fi
-# ==== REVERT T-27 ====
-if want T-27; then
+# ==== REVERT T-24 ====
+if want T-24; then
   rm -rf /etc/postgresql/stext_t27
   [ -f "$ROOT/.t27_made_pgdir" ] && rmdir /etc/postgresql 2>/dev/null || true
   restore_file /etc/redis/redis.conf t27_redis

@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"sort"
 	"strconv"
+	"strings"
 	"syscall"
 )
 
@@ -59,19 +60,31 @@ func parseACL(raw []byte) ([]aclEntry, bool) {
 }
 
 // readACL reads and decodes the access ACL of an absolute host path. ok is false
-// when the path carries no ACL or it cannot be read.
+// when the path carries no ACL or it cannot be read. A sandbox target supplies
+// the attribute through its Xattr hook (tests cannot set system.* attributes on
+// files they do not own), exactly as Getxattr does.
 func (t Target) readACL(absolute string) ([]aclEntry, bool) {
-	size, err := syscall.Getxattr(t.Path(absolute), "system.posix_acl_access", nil)
+	if t.Xattr != nil {
+		raw, err := t.Xattr(absolute, aclXattr)
+		if err != nil || len(raw) <= 4 {
+			return nil, false
+		}
+		return parseACL(raw)
+	}
+	size, err := syscall.Getxattr(t.Path(absolute), aclXattr, nil)
 	if err != nil || size <= 4 {
 		return nil, false
 	}
 	buf := make([]byte, size)
-	n, err := syscall.Getxattr(t.Path(absolute), "system.posix_acl_access", buf)
+	n, err := syscall.Getxattr(t.Path(absolute), aclXattr, buf)
 	if err != nil || n < 4 {
 		return nil, false
 	}
 	return parseACL(buf[:n])
 }
+
+// aclXattr is the extended attribute holding a path's POSIX access ACL.
+const aclXattr = "system.posix_acl_access"
 
 // aclWritersFrom turns decoded ACL entries into the extra write grants the mode
 // bits do not express. Only ACL_USER and ACL_GROUP entries are "extra": the
@@ -90,6 +103,34 @@ func (t Target) readACL(absolute string) ([]aclEntry, bool) {
 // perm.Mode&0o010 test reads the mask's x, not the owning group's own x, and only
 // this masked GROUP_OBJ value is authoritative.
 func (t Target) aclWritersFrom(entries []aclEntry, requireExec bool) (users, groups []string, owningGroupWrite bool) {
+	want := uint16(aclPermWrite)
+	if requireExec {
+		want |= aclPermExec
+	}
+	g := t.aclGrantsFrom(entries, want)
+	return g.Users, g.Groups, g.OwningGroup
+}
+
+// ACLGrants is what a POSIX access ACL grants beyond the owner and "other"
+// classes, for one permission (write, execute, ...), with the mask applied.
+//
+//   - Users: named ACL_USER entries, rendered as the account name, or "uid N"
+//     when the uid is not in the local passwd file (an LDAP/SSSD account).
+//   - Groups: named ACL_GROUP entries, rendered as the group name, or "gid N"
+//     when the gid is not in the local group file. An unresolved group is KEPT:
+//     its members come from a directory service the local files cannot list, so
+//     dropping it would hide a real grant (VM-verified 2026-12-31: an ACL
+//     g:25002:rwx on a NOPASSWD sudo target was missed).
+//   - OwningGroup: the owning group's TRUE permission (GROUP_OBJ AND mask). With
+//     an ACL present the mode's group bits show the mask, not GROUP_OBJ.
+type ACLGrants struct {
+	Users       []string
+	Groups      []string
+	OwningGroup bool
+}
+
+// aclGrantsFrom resolves the entries that grant every bit of want.
+func (t Target) aclGrantsFrom(entries []aclEntry, want uint16) ACLGrants {
 	mask := uint16(0xffff)
 	hasMask := false
 	for _, e := range entries {
@@ -97,40 +138,69 @@ func (t Target) aclWritersFrom(entries []aclEntry, requireExec bool) (users, gro
 			mask, hasMask = e.perm, true
 		}
 	}
-	effective := func(perm, want uint16) bool {
+	effective := func(perm uint16) bool {
 		if hasMask {
 			perm &= mask
 		}
 		return perm&want == want
 	}
-	want := uint16(aclPermWrite)
-	if requireExec {
-		want |= aclPermExec
-	}
 
+	var g ACLGrants
 	for _, e := range entries {
 		switch e.tag {
 		case aclTagUser:
-			if effective(e.perm, want) {
+			if effective(e.perm) {
 				if name := t.UserName(int(e.id)); name != "" {
-					users = append(users, name)
+					g.Users = append(g.Users, name)
 				} else {
-					users = append(users, "uid "+strconv.Itoa(int(e.id)))
+					g.Users = append(g.Users, "uid "+strconv.Itoa(int(e.id)))
 				}
 			}
 		case aclTagGroup:
-			if effective(e.perm, want) {
+			if effective(e.perm) {
 				if name := t.GroupName(int(e.id)); name != "" {
-					groups = append(groups, name)
+					g.Groups = append(g.Groups, name)
+				} else {
+					g.Groups = append(g.Groups, "gid "+strconv.Itoa(int(e.id)))
 				}
 			}
 		case aclTagGroupObj:
-			owningGroupWrite = effective(e.perm, want)
+			g.OwningGroup = effective(e.perm)
 		}
 	}
-	sort.Strings(users)
-	sort.Strings(groups)
-	return users, groups, owningGroupWrite
+	sort.Strings(g.Users)
+	sort.Strings(g.Groups)
+	return g
+}
+
+// ACLExecGrants reads perm.Path's access ACL and returns who it lets execute the
+// file beyond the owner and "other" classes. present is false when the file has
+// no ACL; the caller then reads the mode bits as usual.
+func (t Target) ACLExecGrants(perm Permission) (ACLGrants, bool) {
+	entries, ok := t.readACL(perm.Path)
+	if !ok {
+		return ACLGrants{}, false
+	}
+	return t.aclGrantsFrom(entries, aclPermExec), true
+}
+
+// ACLWriteGrants is ACLExecGrants for write (plus search, for a directory).
+func (t Target) ACLWriteGrants(perm Permission) (ACLGrants, bool) {
+	entries, ok := t.readACL(perm.Path)
+	if !ok {
+		return ACLGrants{}, false
+	}
+	want := uint16(aclPermWrite)
+	if perm.IsDir {
+		want |= aclPermExec
+	}
+	return t.aclGrantsFrom(entries, want), true
+}
+
+// IsUnresolvedID reports whether a rendered name is a numeric "uid N" / "gid N"
+// fallback, i.e. an account or group the local files cannot resolve.
+func IsUnresolvedID(name string) bool {
+	return strings.HasPrefix(name, "uid ") || strings.HasPrefix(name, "gid ")
 }
 
 // aclWriters reads perm.Path's ACL and returns its named-user and named-group

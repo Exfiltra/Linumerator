@@ -85,7 +85,7 @@ func TestSuidDumpableOnlyDebugModeReported(t *testing.T) {
 }
 
 func TestASLRReportedOnlyWhenDisabled(t *testing.T) {
-	// 0 -> LOW finding (formerly check T-14).
+	// 0 -> LOW finding.
 	env := secureSysctls(t).Write("/proc/sys/kernel/randomize_va_space", 0o444, "0\n")
 	hit, reason := scan(env.Target())
 	plain := probe.StripANSI(reason)
@@ -174,6 +174,9 @@ func TestNeitherMACActiveWhenSysInspectable(t *testing.T) {
 	}
 	if probe.MaxSeverity(plain) != probe.SevMedium {
 		t.Fatalf("expected MEDIUM severity, got %v", probe.MaxSeverity(plain))
+	}
+	if strings.Contains(plain, "cat '/sys/kernel/security'") {
+		t.Fatalf("confirm must not cat a directory (/sys/kernel/security), got:\n%s", plain)
 	}
 }
 

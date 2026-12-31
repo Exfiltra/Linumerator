@@ -69,7 +69,7 @@ func TestGroupWritableShadow(t *testing.T) {
 		t.Errorf("unexpected reason: %s", reason)
 	}
 	// /etc/gshadow is 0640 root:shadow with svc in shadow; T-09 must not double-report
-	// group-read on the shadow group (which T-15 owns).
+	// group-read on the shadow group (which T-14 owns).
 	if strings.Contains(reason, "/etc/gshadow") {
 		t.Errorf("/etc/gshadow 0640 root:shadow should not be flagged by T-09: %s", reason)
 	}
@@ -93,7 +93,7 @@ func TestWorldReadableShadow(t *testing.T) {
 func TestRootGroupWriteIsIgnored(t *testing.T) {
 	// root:root 0664 can only be written by root accounts, so it is hardening
 	// advice rather than a confirmed escalation path.
-	env := newEnv(t).Write("/etc/group", 0o664, "root:x:0:\n")
+	env := newEnv(t).Write("/etc/group", 0o664, "root:x:0:\nshadow:x:42:\n")
 
 	if exploitable, reason := scan(env.Target()); exploitable {
 		t.Fatalf("root:root group write must not be reported: %s", reason)
@@ -304,5 +304,49 @@ func TestGroupPasswordHashInEtcGroupReported(t *testing.T) {
 		if strings.Contains(reason, clean) {
 			t.Errorf("safe group %s falsely flagged:\n%s", clean, reason)
 		}
+	}
+	if strings.Contains(reason, "namei -l '/etc/group'") || !strings.Contains(reason, "$2!~/^[!*]/") {
+		t.Errorf("group inline-hash confirm must use awk excluding leading !/*, got:\n%s", reason)
+	}
+}
+
+func TestPasswdInlineHashConfirmUsesAwkNotNamei(t *testing.T) {
+	env := newEnv(t).
+		Write("/etc/passwd", 0o644, "root:x:0:0::/root:/bin/bash\nlegacy:$6$saltsalt$hashvalue:1006:1006::/home/legacy:/bin/bash\n")
+	ex, reason := scan(env.Target())
+	if !ex || strings.Contains(reason, "namei -l '/etc/passwd'") || !strings.Contains(reason, "$2!~/^[!*]/") {
+		t.Fatalf("inline hash in /etc/passwd must use awk confirm, not namei -l: ex=%v reason=%s", ex, reason)
+	}
+}
+
+func TestLDAPOnlyGroupReadableShadowReported(t *testing.T) {
+	// VM-verified 2026-12-31 (AlmaLinux 9.6 + SSSD/LDAP): /etc/shadow 0640
+	// root:<gid 25002>, a gid only LDAP defines. Both an LDAP user and a local
+	// user with that supplementary group read root's hash. The gid is absent
+	// from /etc/group, so membership cannot be proven empty: keep it.
+	env := newEnv(t).
+		Write("/etc/passwd", 0o644, "root:x:0:0::/root:/bin/bash\n").
+		WriteOwned("/etc/shadow", 0o640, 0, 25002, "root:$6$abc$def:19000:0:99999:7:::\n").
+		WriteOwned("/etc/shadow.bak", 0o640, 0, 25002, "root:$6$abc$def:19000:0:99999:7:::\n").
+		Mkdir("/backup", 0o755).
+		WriteOwned("/backup/shadow.ldaptest", 0o640, 0, 25002, "root:$6$abc$def:19000:0:99999:7:::\n")
+	ex, reason := scan(env.Target())
+	if !ex {
+		t.Fatal("shadow readable by an LDAP-only group must be reported")
+	}
+	for _, want := range []string{"/etc/shadow is readable by members of group gid 25002", "/etc/shadow.bak", "/backup/shadow.ldaptest", "getent group 25002"} {
+		if !strings.Contains(reason, want) {
+			t.Errorf("reason missing %q: %s", want, reason)
+		}
+	}
+}
+
+func TestEmptyLocalGroupReadableShadowIgnored(t *testing.T) {
+	// A group that IS in /etc/group with no non-root member confers nothing.
+	env := newEnv(t).
+		Write("/etc/group", 0o644, "root:x:0:\nshadow:x:42:\nempty:x:1600:\n").
+		WriteOwned("/etc/shadow", 0o640, 0, 1600, "root:!:19000:0:99999:7:::\n")
+	if ex, reason := scan(env.Target()); ex {
+		t.Fatalf("empty local group reported: %s", reason)
 	}
 }

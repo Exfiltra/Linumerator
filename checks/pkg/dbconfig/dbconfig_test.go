@@ -21,6 +21,21 @@ func withProc(e *probetest.Env, pid int, comm string, args ...string) *probetest
 	return e
 }
 
+// myProc fakes a mysqld/mariadbd running as the mysql service user (non-root),
+// the normal case. Running as root (uid 0) is the anomaly the root-UDF posture
+// reports, so the skip-grant and option-file tests use a non-root proc and the
+// dedicated uid-0 tests use rootMyProc. The proc's uid is the owner of its
+// /proc/<pid> directory, which listProcs stats.
+func myProc(e *probetest.Env, pid int, comm string, args ...string) *probetest.Env {
+	withProc(e, pid, comm, args...)
+	return e.Chown(fmt.Sprintf("/proc/%d", pid), 1001, 1001)
+}
+
+// rootMyProc fakes a mysqld/mariadbd running as root (uid 0).
+func rootMyProc(e *probetest.Env, pid int, comm string, args ...string) *probetest.Env {
+	return withProc(e, pid, comm, args...) // sandbox /proc dirs are root-owned
+}
+
 const pgHba = "/etc/postgresql/14/main/pg_hba.conf"
 
 func pg(t *testing.T, hba string) (bool, string) {
@@ -207,7 +222,7 @@ func TestRedisNotRunningIsLow(t *testing.T) {
 const debianMyCnf = "[mysqld]\n!includedir /etc/mysql/conf.d/\n!includedir /etc/mysql/mysql.conf.d/\n!includedir /etc/mysql/mariadb.conf.d/\n"
 
 func TestMySQLSkipGrantTables(t *testing.T) {
-	e := withProc(env(t), 400, "mysqld").Write("/etc/mysql/my.cnf", 0o644, debianMyCnf).Write("/etc/mysql/conf.d/x.cnf", 0o644, "[mysqld]\nskip-grant-tables\n")
+	e := myProc(env(t), 400, "mysqld").Write("/etc/mysql/my.cnf", 0o644, debianMyCnf).Write("/etc/mysql/conf.d/x.cnf", 0o644, "[mysqld]\nskip-grant-tables\n")
 	ex, reason := scan(e.Target())
 	if !ex || !strings.Contains(reason, "skip-grant-tables") || !strings.Contains(reason, "severity: HIGH") {
 		t.Fatalf("skip-grant-tables in [mysqld] must be HIGH: %v %q", ex, reason)
@@ -215,14 +230,14 @@ func TestMySQLSkipGrantTables(t *testing.T) {
 }
 
 func TestMySQLSkipGrantTablesInClientGroupQuiet(t *testing.T) {
-	e := withProc(env(t), 400, "mysqld").Write("/etc/mysql/my.cnf", 0o644, debianMyCnf).Write("/etc/mysql/conf.d/x.cnf", 0o644, "[client]\nskip-grant-tables\n")
+	e := myProc(env(t), 400, "mysqld").Write("/etc/mysql/my.cnf", 0o644, debianMyCnf).Write("/etc/mysql/conf.d/x.cnf", 0o644, "[client]\nskip-grant-tables\n")
 	if ex, reason := scan(e.Target()); ex {
 		t.Fatalf("skip-grant-tables under [client] is not read by the server: %s", reason)
 	}
 }
 
 func TestMariaDBConfDirAndUnderscoreForm(t *testing.T) {
-	e := withProc(env(t), 401, "mariadbd").Write("/etc/mysql/my.cnf", 0o644, debianMyCnf).Write("/etc/mysql/mariadb.conf.d/50-server.cnf", 0o644, "[mariadb]\nskip_grant_tables=1\n")
+	e := myProc(env(t), 401, "mariadbd").Write("/etc/mysql/my.cnf", 0o644, debianMyCnf).Write("/etc/mysql/mariadb.conf.d/50-server.cnf", 0o644, "[mariadb]\nskip_grant_tables=1\n")
 	ex, reason := scan(e.Target())
 	if !ex || !strings.Contains(reason, "mariadb.conf.d") {
 		t.Fatalf("skip_grant_tables in mariadb.conf.d [mariadb] must be reported: %v %q", ex, reason)
@@ -230,7 +245,7 @@ func TestMariaDBConfDirAndUnderscoreForm(t *testing.T) {
 }
 
 func TestMySQLIncludedirFollowed(t *testing.T) {
-	e := withProc(env(t), 400, "mysqld").
+	e := myProc(env(t), 400, "mysqld").
 		Write("/etc/my.cnf", 0o644, "[mysqld]\ndatadir=/var/lib/mysql\n!includedir /etc/custom.d\n").
 		Write("/etc/custom.d/z.cnf", 0o644, "[mysqld]\nskip-grant-tables\n")
 	ex, reason := scan(e.Target())
@@ -240,7 +255,7 @@ func TestMySQLIncludedirFollowed(t *testing.T) {
 }
 
 func TestMySQLRunningWithSkipGrantTablesFlag(t *testing.T) {
-	e := withProc(env(t), 402, "mysqld", "--user=mysql", "--skip-grant-tables", "--skip-networking")
+	e := myProc(env(t), 402, "mysqld", "--user=mysql", "--skip-grant-tables", "--skip-networking")
 	ex, reason := scan(e.Target())
 	if !ex || !strings.Contains(reason, "/proc/402/cmdline") || !strings.Contains(reason, "severity: HIGH") {
 		t.Fatalf("a running mysqld with --skip-grant-tables must be HIGH: %v %q", ex, reason)
@@ -248,7 +263,7 @@ func TestMySQLRunningWithSkipGrantTablesFlag(t *testing.T) {
 }
 
 func TestMySQLCleanQuiet(t *testing.T) {
-	e := withProc(env(t), 400, "mysqld").Write("/etc/mysql/my.cnf", 0o644, "[mysqld]\nbind-address=127.0.0.1\n")
+	e := myProc(env(t), 400, "mysqld").Write("/etc/mysql/my.cnf", 0o644, "[mysqld]\nbind-address=127.0.0.1\n")
 	if ex, reason := scan(e.Target()); ex {
 		t.Fatalf("clean my.cnf must be quiet: %s", reason)
 	}
@@ -286,7 +301,7 @@ func TestRedisOnlyNonRootInstanceIsMedium(t *testing.T) {
 // ------------------------------------------------- S-04: option-file semantics
 
 func mysqlConf(t *testing.T, conf string) (bool, string) {
-	e := withProc(env(t), 400, "mysqld").Write("/etc/my.cnf", 0o644, "[mysqld]\n!includedir /etc/my.cnf.d\n").Write("/etc/my.cnf.d/x.cnf", 0o644, conf)
+	e := myProc(env(t), 400, "mysqld").Write("/etc/my.cnf", 0o644, "[mysqld]\n!includedir /etc/my.cnf.d\n").Write("/etc/my.cnf.d/x.cnf", 0o644, conf)
 	return scan(e.Target())
 }
 
@@ -338,11 +353,11 @@ func TestMySQLSkipGrantTablesEnabledValuesReported(t *testing.T) {
 // The S-04 layout: /etc/my.cnf.d on a host with no my.cnf that includes it (stock
 // Debian/Ubuntu, or no MySQL at all) is never read by the server.
 func TestMySQLUnincludedConfDirQuiet(t *testing.T) {
-	e := withProc(env(t), 400, "mysqld").Write("/etc/my.cnf.d/x.cnf", 0o644, "[mysqld]\nskip-grant-tables\n")
+	e := myProc(env(t), 400, "mysqld").Write("/etc/my.cnf.d/x.cnf", 0o644, "[mysqld]\nskip-grant-tables\n")
 	if ex, reason := scan(e.Target()); ex {
 		t.Fatalf("a .cnf in a directory no option file includes is not read: %s", reason)
 	}
-	e = withProc(env(t), 400, "mysqld").
+	e = myProc(env(t), 400, "mysqld").
 		Write("/etc/mysql/my.cnf", 0o644, "[mysqld]\n!includedir /etc/mysql/conf.d/\n").
 		Write("/etc/my.cnf.d/x.cnf", 0o644, "[mysqld]\nskip-grant-tables\n").
 		Write("/etc/mysql/mysql.conf.d/y.cnf", 0o644, "[mysqld]\nskip-grant-tables\n")
@@ -361,13 +376,13 @@ func TestMySQLRHELConfDirIncludedReported(t *testing.T) {
 
 // The last setting in read order wins, across files.
 func TestMySQLLaterSettingWins(t *testing.T) {
-	e := withProc(env(t), 400, "mysqld").
+	e := myProc(env(t), 400, "mysqld").
 		Write("/etc/my.cnf", 0o644, "[mysqld]\nskip-grant-tables\n!includedir /etc/my.cnf.d\n").
 		Write("/etc/my.cnf.d/z.cnf", 0o644, "[mysqld]\nskip-grant-tables = OFF\n")
 	if ex, reason := scan(e.Target()); ex {
 		t.Fatalf("a later OFF overrides an earlier enable: %s", reason)
 	}
-	e = withProc(env(t), 400, "mysqld").
+	e = myProc(env(t), 400, "mysqld").
 		Write("/etc/my.cnf", 0o644, "[mysqld]\n!includedir /etc/my.cnf.d\n").
 		Write("/etc/my.cnf.d/a.cnf", 0o644, "[mysqld]\nskip-grant-tables = OFF\n").
 		Write("/etc/my.cnf.d/b.cnf", 0o644, "[mysqld]\nskip-grant-tables\n")
@@ -381,7 +396,7 @@ func TestMySQLLaterSettingWins(t *testing.T) {
 // includes /etc/my.cnf.d. (The unreadable-file fallback - stock includes assumed,
 // LOW unconfirmed - needs a non-root reader and is verified on the lab VMs.)
 func TestMySQLDirectoryAtMyCnfQuiet(t *testing.T) {
-	e := withProc(env(t), 400, "mysqld").
+	e := myProc(env(t), 400, "mysqld").
 		Mkdir("/etc/my.cnf", 0o755). // exists, cannot be read as a file
 		Write("/etc/my.cnf.d/x.cnf", 0o644, "[mysqld]\nskip-grant-tables\n")
 	ex, reason := scan(e.Target())
@@ -392,12 +407,12 @@ func TestMySQLDirectoryAtMyCnfQuiet(t *testing.T) {
 
 func TestMySQLRunningWithSkipGrantTablesOffQuiet(t *testing.T) {
 	for _, arg := range []string{"--skip-grant-tables=OFF", "--skip_grant_tables=0", "--disable-skip-grant-tables"} {
-		e := withProc(env(t), 402, "mysqld", "--user=mysql", arg)
+		e := myProc(env(t), 402, "mysqld", "--user=mysql", arg)
 		if ex, reason := scan(e.Target()); ex {
 			t.Fatalf("%s does not enable skip-grant-tables: %s", arg, reason)
 		}
 	}
-	e := withProc(env(t), 402, "mysqld", "--user=mysql", "--loose-skip-grant-tables")
+	e := myProc(env(t), 402, "mysqld", "--user=mysql", "--loose-skip-grant-tables")
 	if ex, reason := scan(e.Target()); !ex || !strings.Contains(reason, "/proc/402/cmdline") {
 		t.Fatalf("--loose-skip-grant-tables enables it: %v %q", ex, reason)
 	}
@@ -685,7 +700,7 @@ func TestPgHbaQuotedAllIsLiteral(t *testing.T) {
 // ------------------------------------------- round 2: MySQL versions and flavours
 
 func mysqlConfWith(t *testing.T, conf string, extra func(*probetest.Env)) (bool, string) {
-	e := withProc(env(t), 400, "mysqld").Write("/etc/my.cnf", 0o644, "[mysqld]\n!includedir /etc/my.cnf.d\n").Write("/etc/my.cnf.d/x.cnf", 0o644, conf)
+	e := myProc(env(t), 400, "mysqld").Write("/etc/my.cnf", 0o644, "[mysqld]\n!includedir /etc/my.cnf.d\n").Write("/etc/my.cnf.d/x.cnf", 0o644, conf)
 	if extra != nil {
 		extra(e)
 	}
@@ -749,33 +764,229 @@ func TestMySQLInvalidBooleanByFlavour(t *testing.T) {
 	if ex, reason := mysqlConfWith(t, "[mysqld]\nskip-grant-tables=yes\n", nil); ex {
 		t.Fatalf("an invalid value with nothing earlier is OFF everywhere: %s", reason)
 	}
-	e := withProc(env(t), 401, "mariadbd").Write("/etc/my.cnf", 0o644, conf)
+	e := myProc(env(t), 401, "mariadbd").Write("/etc/my.cnf", 0o644, conf)
 	if ex, reason := scan(e.Target()); ex {
 		t.Fatalf("a running mariadbd settles the flavour: %s", reason)
 	}
 }
 
 func TestMySQLDefaultsFileFromCmdline(t *testing.T) {
-	e := withProc(env(t), 402, "mysqld", "--defaults-file=/opt/db/my.cnf", "--user=mysql").
+	e := myProc(env(t), 402, "mysqld", "--defaults-file=/opt/db/my.cnf", "--user=mysql").
 		Write("/etc/my.cnf", 0o644, "[mysqld]\nskip-grant-tables\n").
 		Write("/opt/db/my.cnf", 0o644, "[mysqld]\nport=3307\n")
 	if ex, reason := scan(e.Target()); ex {
 		t.Fatalf("--defaults-file: /etc/my.cnf is not read: %s", reason)
 	}
-	e = withProc(env(t), 402, "mysqld", "--defaults-file=/opt/db/my.cnf").
+	e = myProc(env(t), 402, "mysqld", "--defaults-file=/opt/db/my.cnf").
 		Write("/opt/db/my.cnf", 0o644, "[mysqld]\n!include /opt/db/extra.cnf\n").
 		Write("/opt/db/extra.cnf", 0o644, "[mysqld]\nskip-grant-tables\n")
 	if ex, reason := scan(e.Target()); !ex || !strings.Contains(reason, "/opt/db/extra.cnf enables skip-grant-tables") || !strings.Contains(reason, "severity: HIGH") {
 		t.Fatalf("--defaults-file target and its includes are read: %v %q", ex, reason)
 	}
-	e = withProc(env(t), 402, "mysqld", "--defaults-extra-file=/opt/db/extra.cnf").
+	e = myProc(env(t), 402, "mysqld", "--defaults-extra-file=/opt/db/extra.cnf").
 		Write("/etc/my.cnf", 0o644, "[mysqld]\nskip-grant-tables\n").
 		Write("/opt/db/extra.cnf", 0o644, "[mysqld]\nskip-grant-tables=OFF\n")
 	if ex, reason := scan(e.Target()); ex {
 		t.Fatalf("--defaults-extra-file is read after /etc/my.cnf and wins: %s", reason)
 	}
-	e = withProc(env(t), 402, "mysqld", "--skip-grant-tables=0").Write("/etc/my.cnf", 0o644, "[mysqld]\nskip-grant-tables\n")
+	e = myProc(env(t), 402, "mysqld", "--skip-grant-tables=0").Write("/etc/my.cnf", 0o644, "[mysqld]\nskip-grant-tables\n")
 	if ex, reason := scan(e.Target()); ex {
 		t.Fatalf("the command line overrides option files: %s", reason)
+	}
+}
+
+// ------------------------------------- root mysqld -> OS root via UDF (T-24)
+
+// A root-run server (uid 0) with an explicit empty secure_file_priv is a
+// UDF-to-OS-root primitive for a FILE-privileged DB account: MEDIUM, and the
+// actor is that DB account, NOT any local user (the check never connects).
+func TestMySQLRootServerUDFPostureMedium(t *testing.T) {
+	e := rootMyProc(env(t), 401, "mariadbd").Write("/etc/my.cnf", 0o644, "[mysqld]\nsecure_file_priv=\n")
+	ex, reason := scan(e.Target())
+	if !ex || !strings.Contains(reason, "severity: MEDIUM") ||
+		!strings.Contains(reason, "runs as root (uid 0) and secure_file_priv is empty") ||
+		!strings.Contains(reason, "FILE and CREATE FUNCTION") {
+		t.Fatalf("root server + empty secure_file_priv must be MEDIUM UDF posture: %v %q", ex, reason)
+	}
+	if strings.Contains(reason, "any local user") {
+		t.Fatalf("the actor is a FILE-privileged DB account, not any local user: %q", reason)
+	}
+}
+
+// MariaDB's compiled default secure_file_priv is build-dependent (RHEL empty,
+// Debian NULL), so an unset value on a root server is LOW, unconfirmed - never a
+// false MEDIUM.
+func TestMySQLRootServerMariaDBDefaultLowUnconfirmed(t *testing.T) {
+	e := rootMyProc(env(t), 401, "mariadbd").Write("/etc/my.cnf", 0o644, "[mysqld]\nbind-address=127.0.0.1\n")
+	ex, reason := scan(e.Target())
+	if !ex || !strings.Contains(reason, "severity: LOW") || !strings.Contains(reason, "unconfirmed") ||
+		!strings.Contains(reason, "build-dependent") {
+		t.Fatalf("root MariaDB with the default secure_file_priv must be LOW unconfirmed: %v %q", ex, reason)
+	}
+}
+
+// secure_file_priv set to a directory outside the plugin dir blocks the FILE
+// write: no UDF path, quiet. MySQL >= 5.7's package default does the same.
+func TestMySQLRootServerSecureFilePrivRestrictedQuiet(t *testing.T) {
+	e := rootMyProc(env(t), 401, "mariadbd").Write("/etc/my.cnf", 0o644, "[mysqld]\nsecure_file_priv=/var/lib/mysql-files\n")
+	if ex, reason := scan(e.Target()); ex {
+		t.Fatalf("a restricting secure_file_priv blocks the UDF path: %s", reason)
+	}
+	e = rootMyProc(env(t), 400, "mysqld").Write("/etc/my.cnf", 0o644, "[mysqld]\n")
+	mysqlPkg("8.0")(e)
+	if ex, reason := scan(e.Target()); ex {
+		t.Fatalf("MySQL 8.0 default secure_file_priv is restricted: %s", reason)
+	}
+	// secure_file_priv = NULL disables FILE operations entirely.
+	e = rootMyProc(env(t), 401, "mariadbd").Write("/etc/my.cnf", 0o644, "[mysqld]\nsecure_file_priv=NULL\n")
+	if ex, reason := scan(e.Target()); ex {
+		t.Fatalf("secure_file_priv = NULL blocks FILE operations: %s", reason)
+	}
+}
+
+// MySQL <= 5.5 defaulted to an empty secure_file_priv (open), so a root server of
+// that version is MEDIUM without any config setting.
+func TestMySQLRootServerOldMySQLDefaultOpenMedium(t *testing.T) {
+	e := rootMyProc(env(t), 400, "mysqld").Write("/etc/my.cnf", 0o644, "[mysqld]\n")
+	mysqlPkg("5.5")(e)
+	ex, reason := scan(e.Target())
+	if !ex || !strings.Contains(reason, "severity: MEDIUM") || !strings.Contains(reason, "secure_file_priv is empty") {
+		t.Fatalf("MySQL 5.5 default secure_file_priv is empty (open): %v %q", ex, reason)
+	}
+}
+
+// Unknown flavour and version: LOW, unconfirmed (never a false CRITICAL/MEDIUM).
+func TestMySQLRootServerUnknownVersionLowUnconfirmed(t *testing.T) {
+	e := rootMyProc(env(t), 400, "mysqld").Write("/etc/my.cnf", 0o644, "[mysqld]\nbind-address=127.0.0.1\n")
+	ex, reason := scan(e.Target())
+	if !ex || !strings.Contains(reason, "severity: LOW") || !strings.Contains(reason, "unconfirmed") {
+		t.Fatalf("root mysqld of unknown version must be LOW unconfirmed: %v %q", ex, reason)
+	}
+}
+
+// A non-root mysqld (the mysql service user) is not a UDF-to-OS-root primitive.
+func TestMySQLNonRootServerNoUDFPosture(t *testing.T) {
+	e := myProc(env(t), 401, "mariadbd").Write("/etc/my.cnf", 0o644, "[mysqld]\nsecure_file_priv=\n")
+	if ex, reason := scan(e.Target()); ex {
+		t.Fatalf("a non-root mariadbd must not report the UDF posture: %s", reason)
+	}
+}
+
+// skip-grant-tables on a root-run server with an open FILE path = any local user
+// to OS root via a UDF: CRITICAL.
+func TestMySQLRootSkipGrantCritical(t *testing.T) {
+	e := rootMyProc(env(t), 401, "mariadbd").Write("/etc/my.cnf", 0o644, "[mysqld]\nskip-grant-tables\nsecure_file_priv=\n")
+	ex, reason := scan(e.Target())
+	if !ex || !strings.Contains(reason, "severity: CRITICAL") || !strings.Contains(reason, "any local user") ||
+		!strings.Contains(reason, "code execution as root") {
+		t.Fatalf("root skip-grant + open FILE path must be CRITICAL any-local-user->root: %v %q", ex, reason)
+	}
+}
+
+// skip-grant on a root server whose secure_file_priv blocks the plugin dir stays
+// HIGH (full DB control) - the UDF path to OS root is blocked, not CRITICAL.
+func TestMySQLRootSkipGrantRestrictedStaysHigh(t *testing.T) {
+	e := rootMyProc(env(t), 401, "mariadbd").Write("/etc/my.cnf", 0o644, "[mysqld]\nskip-grant-tables\nsecure_file_priv=/var/lib/mysql-files\n")
+	ex, reason := scan(e.Target())
+	if !ex || !strings.Contains(reason, "severity: HIGH") || strings.Contains(reason, "CRITICAL") ||
+		!strings.Contains(reason, "blocking the UDF path") {
+		t.Fatalf("restricted secure_file_priv blocks the UDF escalation: %v %q", ex, reason)
+	}
+}
+
+// skip-grant on a root server whose default secure_file_priv is unknown stays
+// HIGH (skip-grant itself is confirmed) with an unconfirmed UDF note, not CRITICAL.
+func TestMySQLRootSkipGrantUnknownSFPStaysHigh(t *testing.T) {
+	e := rootMyProc(env(t), 401, "mariadbd").Write("/etc/my.cnf", 0o644, "[mysqld]\nskip-grant-tables\n")
+	ex, reason := scan(e.Target())
+	if !ex || !strings.Contains(reason, "severity: HIGH") || strings.Contains(reason, "CRITICAL") ||
+		!strings.Contains(reason, "build-dependent") {
+		t.Fatalf("unknown secure_file_priv keeps skip-grant HIGH with an unconfirmed note: %v %q", ex, reason)
+	}
+}
+
+// secure_file_priv pointed at a directory that contains the plugin dir is still
+// open to the UDF write.
+func TestMySQLRootServerSecureFilePrivCoversPluginDir(t *testing.T) {
+	e := rootMyProc(env(t), 401, "mariadbd").Write("/etc/my.cnf", 0o644, "[mysqld]\nsecure_file_priv=/usr/lib64/mariadb\n")
+	ex, reason := scan(e.Target())
+	if !ex || !strings.Contains(reason, "severity: MEDIUM") {
+		t.Fatalf("secure_file_priv containing the plugin dir is open: %v %q", ex, reason)
+	}
+}
+
+// No running server (config only): no uid to read, so no UDF posture at all.
+func TestMySQLRootUDFNeedsRunningServer(t *testing.T) {
+	e := env(t).Write("/etc/my.cnf", 0o644, "[mysqld]\nsecure_file_priv=\n")
+	if ex, reason := scan(e.Target()); ex {
+		t.Fatalf("no running server: no UDF posture: %s", reason)
+	}
+}
+
+// --- review round 3: connect target / role correctness in the exploit line ---
+
+// A non-default TCP port must appear in the redis-cli command, not a bare -h.
+func TestRedisNonDefaultPortInExploit(t *testing.T) {
+	ex, reason := redis(t, "bind 127.0.0.1\nport 6380\n", debRedis6)
+	if !ex || !strings.Contains(reason, "-p 6380") {
+		t.Fatalf("non-default port must be carried into the client command: %v %q", ex, reason)
+	}
+}
+
+// With plain TCP disabled (port 0) the client must target the Unix socket (-s),
+// not -h 127.0.0.1 (which would fail with Connection refused).
+func TestRedisUnixSocketInExploit(t *testing.T) {
+	ex, reason := redis(t, "port 0\nunixsocket redis.sock\n", debRedis6)
+	if !ex || !strings.Contains(reason, "-s 'redis.sock'") || strings.Contains(reason, "-h 127.0.0.1 ping") {
+		t.Fatalf("socket-only Redis must connect via -s <socket>, not -h: %v %q", ex, reason)
+	}
+}
+
+// A local trust rule that trusts a non-postgres role must drive psql with that
+// role and no -h (local = Unix-domain socket); COPY ... TO PROGRAM is superuser-only.
+func TestPgHbaLocalNonSuperuserRoleInExploit(t *testing.T) {
+	ex, reason := pg(t, "local all postgres peer\nlocal appdb appuser trust\n")
+	if !ex || !strings.Contains(reason, "-U appuser") {
+		t.Fatalf("exploit must use the actually-trusted role: %v %q", ex, reason)
+	}
+	if strings.Contains(reason, "-h 127.0.0.1 -U appuser") {
+		t.Fatalf("a local (socket) rule must not print -h: %q", reason)
+	}
+	if strings.Contains(reason, "TO PROGRAM") {
+		t.Fatalf("non-superuser exploit must not claim COPY ... TO PROGRAM: %q", reason)
+	}
+}
+
+// A superuser host trust rule keeps -h 127.0.0.1 -U postgres and the COPY note.
+func TestPgHbaSuperuserHostExploitUnchanged(t *testing.T) {
+	ex, reason := pg(t, "host all all 127.0.0.1/32 trust\n")
+	if !ex || !strings.Contains(reason, "psql -h 127.0.0.1 -U postgres") || !strings.Contains(reason, "TO PROGRAM") {
+		t.Fatalf("superuser host trust must keep -h/-U postgres and the COPY note: %v %q", ex, reason)
+	}
+}
+
+// A replication-only trust rule must emit pg_basebackup, not a regular SQL psql query.
+func TestPgHbaReplicationOnlyUsesPgBasebackup(t *testing.T) {
+	ex, reason := pg(t, "host replication repluser 127.0.0.1/32 trust\n")
+	if !ex || !strings.Contains(reason, "pg_basebackup -h 127.0.0.1 -U repluser") || strings.Contains(reason, "select current_user") {
+		t.Fatalf("replication-only trust rule must use pg_basebackup, not psql select: %v %q", ex, reason)
+	}
+}
+
+// Stopped Redis confirm must exit 0 even when requirepass is absent/commented, and
+// running root-UDF confirm must verify the daemon PID's uid 0 via ps.
+func TestStoppedRedisAndRootUDFConfirms(t *testing.T) {
+	e := env(t).Write("/etc/redis/redis.conf", 0o644, "# requirepass foobared\nport 6379\n")
+	ex, reason := scan(e.Target())
+	if !ex || !strings.Contains(reason, "|| echo 'no active requirepass/ACL line") {
+		t.Fatalf("stopped Redis confirm must handle absent requirepass cleanly: %v %q", ex, reason)
+	}
+
+	e2 := rootMyProc(env(t), 401, "mariadbd").
+		Mkdir("/usr/lib/mysql/plugin", 0o755).
+		Write("/etc/my.cnf", 0o644, "[mysqld]\nsecure_file_priv=\n")
+	ex2, reason2 := scan(e2.Target())
+	if !ex2 || !strings.Contains(reason2, "ps -o uid=,user=,comm= -p 401") || !strings.Contains(reason2, "'/usr/lib/mysql/plugin'") {
+		t.Fatalf("root-UDF confirm must check ps uid for PID 401 and detect Debian/Ubuntu plugin dir: %v %q", ex2, reason2)
 	}
 }

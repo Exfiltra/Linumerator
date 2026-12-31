@@ -1,4 +1,4 @@
-# T-17 — Permissive or writable doas configuration
+# T-16 — Permissive or writable doas configuration
 
 ATT&CK: T1548.003. Package: `checks/pkg/doasconf` (entry point `doasconf.Check` -> `scan`).
 
@@ -50,9 +50,9 @@ Set per finding:
 - **`permit nopass ...`**: the capabilities are attached, and severity is computed from
   them and the victim — a shell as root is **CRITICAL**, a shell as another user is
   **HIGH**, a command-restricted break-out follows the same capability-class rule.
-- **`permit ...` without `nopass`**: `Finding.Sev` is set explicitly to `SevMedium`, and
-  the capability is downgraded to a plain `Command` (`abuse:` line), because a password is
-  still required.
+- **`permit ...` without `nopass`**: `Finding.Sev` is set explicitly to `SevMedium`; the
+  attack renders as an `exploit:` line (`doas /bin/sh`) with the fix in the `abuse:` line,
+  rather than a `gains:` capability block, because a password is still required.
 
 ## Not reported
 
@@ -83,7 +83,7 @@ Run block:
 
 ```
 
-[+] T-17 - Permissive or writable doas configuration
+[+] T-16 - Permissive or writable doas configuration
 [!] /etc/doas.conf permit nopass grants user bob any command as root with no password
       severity: CRITICAL
       effect: spawn a shell as root
@@ -95,19 +95,19 @@ Run block:
 Summary line:
 
 ```
-true   T-17   Permissive or writable doas configuration
+true   T-16   Permissive or writable doas configuration
 ```
 
 Confirmed findings:
 
 ```
 Confirmed findings:
-  T-17 /etc/doas.conf permit nopass grants user bob any command as root with no password -> spawn a shell as root
-  T-17 severity: CRITICAL
-  T-17 who:     user bob -> root
-  T-17 gains:  spawn a shell (as root)
-  T-17 spawn a shell:  doas /bin/sh
-       see docs/T-17-doas-configuration.md
+  T-16 /etc/doas.conf permit nopass grants user bob any command as root with no password -> spawn a shell as root
+  T-16 severity: CRITICAL
+  T-16 who:     user bob -> root
+  T-16 gains:  spawn a shell (as root)
+  T-16 spawn a shell:  doas /bin/sh
+       see docs/T-16-doas-configuration.md
 ```
 
 Variants:
@@ -115,7 +115,7 @@ Variants:
 - `permit nopass bob as alice`: `-> alice`, severity `HIGH`, command `doas -u alice /bin/sh`.
 - `permit bob as root` (no `nopass`): evidence `permit grants user bob any command as root
   (a password is required)`, effect `spawn a shell as root (doas; the account's own
-  password is required)`, severity `MEDIUM`, and an `abuse:  doas /bin/sh` line instead of
+  password is required)`, severity `MEDIUM`, and an `exploit:  doas /bin/sh` line instead of
   a `gains:`/capability block.
 - `permit nopass bob as root cmd /usr/bin/find`: evidence `permit nopass grants user bob
   '/usr/bin/find' as root with no password`, effect `run '/usr/bin/find' to escalate as
@@ -127,7 +127,7 @@ Variants:
 Writable or non-root-owned config is **not** reported: doas refuses a group-/world-writable
 or non-root-owned `doas.conf` and ignores it entirely (VM-verified on Kali), so a mode
 `0666 root:root`, a non-root-owned, or a `0664 root:root` config is skipped — both the
-file itself and every rule in it — and T-17 stays clean for it.
+file itself and every rule in it — and T-16 stays clean for it.
 
 ### Clean
 
@@ -135,11 +135,11 @@ Assumed state: neither `doas.conf` path exists (doas not installed, or no config
 
 ```
 
-[+] T-17 - Permissive or writable doas configuration
+[+] T-16 - Permissive or writable doas configuration
 ```
 
 ```
-false  T-17   Permissive or writable doas configuration
+false  T-16   Permissive or writable doas configuration
 ```
 
 The recorded reason is `Not exploitable`. A config with only `deny` rules, only
@@ -148,9 +148,13 @@ admin-group permits, or only harmless command-restricted permits is also clean.
 ### Unavailable
 
 This check never returns `probe.Unavailable`: an unreadable or absent config is simply
-skipped (`continue`), so there is no `[error]` line or `error` summary status for T-17.
+skipped (`continue`), so there is no `[error]` line or `error` summary status for T-16.
 
 ## Confirm by hand
+
+The scanner prints a per-finding `confirm:` line: `cat /etc/doas.conf` — the permit rule that
+grants this, rather than the default `namei -l` on the file.
+
 
 - `cat /etc/doas.conf` (or `/usr/local/etc/doas.conf`).
 - `ls -l /etc/doas.conf` — it should be `0644 root:root` or stricter.

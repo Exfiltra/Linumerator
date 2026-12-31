@@ -1,4 +1,4 @@
-// Package sessionsockets implements check T-26: tmux server sockets that another
+// Package sessionsockets implements check T-23: tmux server sockets that another
 // user can connect to.
 //
 // A tmux server runs as the user who started it and executes whatever a connected
@@ -39,12 +39,14 @@
 //   - ssh-agent / gpg-agent. OpenSSH ssh-agent checks SO_PEERCRED and refuses a
 //     client of another uid; a 0777 agent socket refused a second user on both VMs.
 //
-// Documentation: docs/T-26-session-sockets.md
+// Documentation: docs/T-23-session-sockets.md
 package sessionsockets
 
 import (
 	"fmt"
 	"os"
+	"path"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
@@ -64,6 +66,66 @@ func isTmuxSocket(socketPath string) bool {
 		}
 	}
 	return false
+}
+
+// customTmuxSockets discovers tmux server sockets placed outside a tmux-<uid>
+// directory with `tmux -S <path>` (e.g. HTB Valentine's /.devs/dev_sess), which
+// isTmuxSocket cannot recognise by path alone. It reads the command line of every
+// running tmux process (server or client) and keeps each -S path that is also a
+// live listening socket in /proc/net/unix. Cross-checking against the listening
+// set is what makes this safe: a stale -S argument, or any non-tmux listener that
+// happens to sit on an /opt path, is never classified as tmux.
+//
+// /proc/<pid>/cmdline is world-readable by default (verified on CentOS Stream 10:
+// a root tmux server's cmdline was -r--r--r-- and retained the original -S
+// argument; the server's setproctitle did not rewrite it). A low-privilege scan
+// under hidepid, or against a process it may not read, simply does not discover
+// the path and reports nothing for it - never a false positive.
+func customTmuxSockets(t probe.Target, listening map[string]bool) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, e := range t.Entries("/proc") {
+		if _, err := strconv.Atoi(e.Name()); err != nil {
+			continue
+		}
+		raw, err := t.Read(filepath.Join("/proc", e.Name(), "cmdline"))
+		if err != nil {
+			continue
+		}
+		argv := strings.Split(strings.TrimRight(raw, "\x00"), "\x00")
+		if len(argv) == 0 || path.Base(argv[0]) != "tmux" {
+			continue
+		}
+		for _, p := range tmuxSocketArgs(argv) {
+			if listening[p] && !isTmuxSocket(p) && !seen[p] {
+				seen[p] = true
+				out = append(out, p)
+			}
+		}
+	}
+	return out
+}
+
+// tmuxSocketArgs extracts the socket paths of the -S option from a tmux argv.
+// tmux parses options with getopt, so -S takes the socket path either as the next
+// argument ("-S /path") or attached to the flag ("-S/path"). Other forms (a
+// trailing -S bundled with non-argument flags) are left unparsed; the listening
+// cross-check means a missed path only means "not reported", never a wrong report.
+func tmuxSocketArgs(argv []string) []string {
+	var out []string
+	for i := 1; i < len(argv); i++ {
+		a := argv[i]
+		switch {
+		case a == "-S":
+			if i+1 < len(argv) {
+				out = append(out, path.Clean(argv[i+1]))
+				i++
+			}
+		case strings.HasPrefix(a, "-S") && !strings.HasPrefix(a, "--"):
+			out = append(out, path.Clean(a[2:]))
+		}
+	}
+	return out
 }
 
 // tmuxVersion is the installed tmux version. known is false when tmux -V cannot
@@ -160,14 +222,23 @@ func Check() (bool, string) {
 func scan(t probe.Target) (bool, string) {
 	listening := t.ListeningUnixSockets()
 
-	paths := make([]string, 0, len(listening))
+	pathSet := map[string]bool{}
 	for p := range listening {
 		if isTmuxSocket(p) {
-			paths = append(paths, p)
+			pathSet[p] = true
 		}
 	}
-	if len(paths) == 0 {
+	// Custom `tmux -S <path>` sockets outside a tmux-<uid> directory, discovered
+	// from running tmux process command lines and confirmed against /proc/net/unix.
+	for _, p := range customTmuxSockets(t, listening) {
+		pathSet[p] = true
+	}
+	if len(pathSet) == 0 {
 		return probe.Verdict(t.Report(nil))
+	}
+	paths := make([]string, 0, len(pathSet))
+	for p := range pathSet {
+		paths = append(paths, p)
 	}
 	sort.Strings(paths)
 
@@ -193,7 +264,8 @@ func scan(t probe.Target) (bool, string) {
 			continue // nobody but the owner (or root) can connect
 		}
 		finding.Evidence = strings.Replace(finding.Evidence, "is writable by", "is a live tmux session socket connectable by", 1)
-		finding.Command = "tmux -S " + p + " attach   # runs as the socket owner; restrict the socket and its tmux-<uid> directory to owner-only"
+		finding.Command = "restrict the socket and its tmux-<uid> directory to owner-only (chmod 700)"
+		finding.Exploit = "tmux -S " + probe.ShellQuote(p) + " attach   # run commands as the socket owner " + victim
 
 		switch {
 		case !version.known:
@@ -222,13 +294,19 @@ func applyServerACL(t probe.Target, f probe.Finding, perm probe.Permission, owne
 		f.Sev = probe.SevLow
 		f.Evidence = fmt.Sprintf("is a live tmux session socket connectable by %s %s; %s denies other users by default (server-access ACL) and the ACL could not be read - unconfirmed", f.Actor, mode, v.raw)
 		f.Effect = "connect to the tmux server as " + victim + " only if its owner granted access with tmux server-access"
-		f.Command = "tmux -S " + socketPath + " server-access -l   # run as the socket owner; any (W) entry can run commands as " + victim
+		f.Command = "restrict the socket to owner-only (chmod 700 the tmux-<uid> directory)"
+		if owner != "" {
+			f.Confirm = "runuser -u " + probe.ShellQuote(owner) + " -- tmux -S " + probe.ShellQuote(socketPath) + " server-access -l   # list the ACL as the socket owner " + owner
+		} else {
+			f.Confirm = fmt.Sprintf("stat -c '%%a %%u:%%g %%n' %s   # owner UID %d has no /etc/passwd entry; inspect the tmux ACL as that UID", probe.ShellQuote(socketPath), perm.UID)
+		}
 		return f, true
 	}
 	if r, reached := t.Reach(socketPath, probe.Audience{Users: canConnect(t, perm, write)}, victim); reached {
 		f.Actor = r.Scope
 		f.Evidence = fmt.Sprintf("is a live tmux session socket (%s, >= 3.3); server-access grants read-write to %s, who can connect %s", v.raw, r.Scope, mode)
-		f.Command = "tmux -S " + socketPath + " attach   # remove the grant (tmux server-access -d <user>) and restrict the socket to owner-only"
+		f.Command = "tmux -S " + probe.ShellQuote(socketPath) + " server-access -d <user>   # remove the grant, then restrict the socket to owner-only"
+		f.Exploit = "tmux -S " + probe.ShellQuote(socketPath) + " attach   # run commands as " + victim
 		return f, true
 	}
 	if r, reached := t.Reach(socketPath, probe.Audience{Users: canConnect(t, perm, read)}, victim); reached {
@@ -236,7 +314,8 @@ func applyServerACL(t probe.Target, f probe.Finding, perm probe.Permission, owne
 		f.Sev = probe.SevMedium
 		f.Evidence = fmt.Sprintf("is a live tmux session socket (%s, >= 3.3); server-access grants read-only access to %s, who can connect %s", v.raw, r.Scope, mode)
 		f.Effect = "attach read-only and watch " + victim + "'s tmux session (no command input)"
-		f.Command = "tmux -S " + socketPath + " attach -r   # remove the grant (tmux server-access -d <user>) and restrict the socket to owner-only"
+		f.Command = "tmux -S " + probe.ShellQuote(socketPath) + " server-access -d <user>   # remove the grant, then restrict the socket to owner-only"
+		f.Exploit = "tmux -S " + probe.ShellQuote(socketPath) + " attach -r   # watch " + victim + "'s session read-only"
 		return f, true
 	}
 	return f, false // tmux >= 3.3 with no usable grant: the loose mode alone gives nothing

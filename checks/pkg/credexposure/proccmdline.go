@@ -27,9 +27,8 @@ const maxProcCmdlineFindings = 25
 // Exposure is decided by probe.Reach through readersOtherThan, exactly as for
 // history files: it walks /, /proc and /proc/<pid>. When /proc is mounted with
 // hidepid=1 or hidepid=2 the kernel drops the world-search bit on /proc/<pid>,
-// Reach finds no non-owner reader, and nothing is reported. This replaces the
-// old T-22 "/proc without hidepid" posture note with an evidence-grounded
-// finding that fires only when a secret is actually visible.
+// Reach finds no non-owner reader, and nothing is reported. The finding is
+// evidence-grounded: it fires only when a secret is actually visible.
 func scanProcCmdlines(t probe.Target) []probe.Finding {
 	var pids []int
 	for _, e := range t.Entries("/proc") {
@@ -110,7 +109,9 @@ func scanProcCmdlines(t probe.Target) []probe.Finding {
 			Actor:    readers,
 			Gains:    gains,
 			Effect:   "read another account's process arguments with ps or /proc and harvest the cleartext credential",
-			Command:  fmt.Sprintf("tr '\\0' ' ' < %s   # secret is visible to any local user while the process runs; pass credentials via a file, environment or stdin, not an argv token, and rotate it", cmdPath),
+			Command:  "pass credentials via a file, environment or stdin, not an argv token, and rotate the exposed secret",
+			Confirm:  fmt.Sprintf("ps -o user=,args= -p %d   # the process exposing the secret in argv", pid),
+			Exploit:  fmt.Sprintf("tr '\\0' ' ' < %s   # prints the cleartext credential from the running process's argv", cmdPath),
 			Sev:      sev,
 		})
 	}

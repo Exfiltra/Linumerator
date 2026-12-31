@@ -73,7 +73,8 @@ Input — `/etc/profile.d/ops.sh` at `0664 root:ops`, with account `ops` in grou
       severity: CRITICAL
       effect: append a command to a file that is sourced by /etc/profile at every login
       who:    members of group ops -> root
-      abuse:  echo 'cp /bin/bash /tmp/rb; chmod +s /tmp/rb' >> /etc/profile.d/ops.sh   # then: /tmp/rb -p
+      abuse:  restrict write access: chown root:root /etc/profile.d/ops.sh && chmod go-w /etc/profile.d/ops.sh (or remove it)
+      exploit:  echo 'cp /bin/bash /tmp/rb; chmod +s /tmp/rb' >> /etc/profile.d/ops.sh   # then: /tmp/rb -p
 ```
 
 ```text
@@ -84,7 +85,8 @@ true   T-11   Writable login and boot profiles
   T-11 /etc/profile.d/ops.sh is writable by members of group ops (0664 root:ops) -> append a command to a file that is sourced by /etc/profile at every login
   T-11 severity: CRITICAL
   T-11 who:     members of group ops -> root
-  T-11 abuse:   echo 'cp /bin/bash /tmp/rb; chmod +s /tmp/rb' >> /etc/profile.d/ops.sh   # then: /tmp/rb -p
+  T-11 abuse:   restrict write access: chown root:root /etc/profile.d/ops.sh && chmod go-w /etc/profile.d/ops.sh (or remove it)
+  T-11 exploit:   echo 'cp /bin/bash /tmp/rb; chmod +s /tmp/rb' >> /etc/profile.d/ops.sh   # then: /tmp/rb -p
        see docs/T-11-writable-login-profiles.md
 ```
 
@@ -98,7 +100,8 @@ Input — `/etc/profile.d` at `0777 root:root`:
       severity: CRITICAL
       effect: add a new snippet that is sourced by /etc/profile at every login
       who:    any user on the system -> root
-      abuse:  echo 'cp /bin/bash /tmp/rb; chmod +s /tmp/rb' > /etc/profile.d/zz-evil.sh   # then: /tmp/rb -p
+      abuse:  restrict write access: chown root:root /etc/profile.d && chmod go-w /etc/profile.d (or remove it)
+      exploit:  echo 'cp /bin/bash /tmp/rb; chmod +s /tmp/rb' > /etc/profile.d/zz-evil.sh   # then: /tmp/rb -p
 ```
 
 ```text
@@ -109,7 +112,8 @@ true   T-11   Writable login and boot profiles
   T-11 /etc/profile.d is writable by any user on the system (0777 root:root) -> add a new snippet that is sourced by /etc/profile at every login
   T-11 severity: CRITICAL
   T-11 who:     any user on the system -> root
-  T-11 abuse:   echo 'cp /bin/bash /tmp/rb; chmod +s /tmp/rb' > /etc/profile.d/zz-evil.sh   # then: /tmp/rb -p
+  T-11 abuse:   restrict write access: chown root:root /etc/profile.d && chmod go-w /etc/profile.d (or remove it)
+  T-11 exploit:   echo 'cp /bin/bash /tmp/rb; chmod +s /tmp/rb' > /etc/profile.d/zz-evil.sh   # then: /tmp/rb -p
        see docs/T-11-writable-login-profiles.md
 ```
 
@@ -126,7 +130,8 @@ Input — `/etc/rc.local` at `0775 root:ops` (group `ops` has a member):
       severity: CRITICAL
       effect: append a command to a file that is executed as root at the end of boot
       who:    members of group ops -> root
-      abuse:  echo 'cp /bin/bash /tmp/rb; chmod +s /tmp/rb' >> /etc/rc.local   # then: /tmp/rb -p
+      abuse:  restrict write access: chown root:root /etc/rc.local && chmod go-w /etc/rc.local (or remove it)
+      exploit:  echo 'cp /bin/bash /tmp/rb; chmod +s /tmp/rb' >> /etc/rc.local   # then: /tmp/rb -p
 ```
 
 ```text
@@ -137,7 +142,8 @@ true   T-11   Writable login and boot profiles
   T-11 /etc/rc.local is writable by members of group ops (0775 root:ops) -> append a command to a file that is executed as root at the end of boot
   T-11 severity: CRITICAL
   T-11 who:     members of group ops -> root
-  T-11 abuse:   echo 'cp /bin/bash /tmp/rb; chmod +s /tmp/rb' >> /etc/rc.local   # then: /tmp/rb -p
+  T-11 abuse:   restrict write access: chown root:root /etc/rc.local && chmod go-w /etc/rc.local (or remove it)
+  T-11 exploit:   echo 'cp /bin/bash /tmp/rb; chmod +s /tmp/rb' >> /etc/rc.local   # then: /tmp/rb -p
        see docs/T-11-writable-login-profiles.md
 ```
 
@@ -174,6 +180,11 @@ error  T-11   Writable login and boot profiles
 ```
 
 ## Confirm by hand
+
+The scanner prints a per-finding `confirm:` line: `namei -l <path>`, which lists the mode and
+owner of every component on the way to the target — confirming its writability and the
+searchability of each parent directory (reachability) in one command.
+
 
 ```sh
 ls -l /etc/profile /etc/bash.bashrc /etc/bashrc /etc/zsh/zshrc /etc/zsh/zprofile \
@@ -215,12 +226,12 @@ next upgrade will undo it.
 
 ## Known limits
 
-- **The `/etc/environment` abuse line does not fit the file.** `pam_env` parses
+- **The `/etc/environment` exploit line does not fit the file.** `pam_env` parses
   `KEY=value` lines; it does not execute them. The reported command (`echo 'cp
   /bin/bash …' >> /etc/environment`) will not run anything — the real abuse of a
   writable `/etc/environment` (or `environment.d/*.conf`) is setting `LD_PRELOAD`,
   `PATH` or `BASH_ENV` for every session. The *finding* is correct; the suggested
-  command is not.
+  exploit command is not.
 - **Fixed path list.** `/etc/zshenv`, `/etc/csh.cshrc`, `/etc/bash_completion.d`,
   `/etc/X11/Xsession.d`, `/etc/skel`, `/usr/lib/update-motd.d`, `/etc/motd.d`,
   `/etc/profile.d` equivalents on other shells, and per-user dotfiles

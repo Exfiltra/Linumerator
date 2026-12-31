@@ -33,7 +33,8 @@ Assumed `/etc/exports` line: `/srv/data 10.0.0.0/24(rw,sync,no_root_squash)`
       severity: CRITICAL
       effect: write a root-owned setuid shell onto the share and run it on the server
       who:    root on any client that can mount it -> root
-      abuse:  mount -t nfs server:/srv/data /mnt && cp /bin/bash /mnt/rb && chmod +s /mnt/rb   # then on server: /srv/data/rb -p
+      abuse:  export with root_squash (remove no_root_squash) in /etc/exports
+      exploit:  mount -t nfs server:/srv/data /mnt && cp /bin/bash /mnt/rb && chmod +s /mnt/rb   # then on server: /srv/data/rb -p
 ```
 Summary line:
 ```
@@ -44,7 +45,8 @@ Confirmed findings:
   T-13 /srv/data is exported rw,no_root_squash to 10.0.0.0/24 (/etc/exports) -> write a root-owned setuid shell onto the share and run it on the server
   T-13 severity: CRITICAL
   T-13 who:     root on any client that can mount it -> root
-  T-13 abuse:   mount -t nfs server:/srv/data /mnt && cp /bin/bash /mnt/rb && chmod +s /mnt/rb   # then on server: /srv/data/rb -p
+  T-13 abuse:   export with root_squash (remove no_root_squash) in /etc/exports
+  T-13 exploit:   mount -t nfs server:/srv/data /mnt && cp /bin/bash /mnt/rb && chmod +s /mnt/rb   # then on server: /srv/data/rb -p
        see docs/T-13-nfs-root-squash.md
 ```
 For `/srv/data (rw,no_root_squash)` the evidence reads `… to * (world) (/etc/exports)`.
@@ -62,6 +64,10 @@ This check never returns `probe.Unavailable`: an unreadable `/etc/exports` is re
 as clean (see Known limits). `error` only appears on a panic.
 
 ## Confirm by hand
+
+The scanner prints a per-finding `confirm:` line: `showmount -e localhost; grep <share> /etc/exports`
+— the export entry and its options, rather than the default `namei -l` on the share directory.
+
 `cat /etc/exports /etc/exports.d/*.exports`; `exportfs -v`; `showmount -e <server>`.
 
 ## Exploit

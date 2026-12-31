@@ -52,7 +52,7 @@ func checkKernelSysctls(t probe.Target) ([]probe.Finding, bool) {
 		))
 	}
 
-	// ASLR (formerly check T-14). 0 disables it; 1 (libraries only) and 2 (full)
+	// ASLR. 0 disables it; 1 (libraries only) and 2 (full)
 	// are not reported.
 	if val, ok := readInt(t, knobASLR, &readableCount); ok && val == 0 {
 		findings = append(findings, postureFinding(

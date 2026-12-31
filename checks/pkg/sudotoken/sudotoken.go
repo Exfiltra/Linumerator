@@ -76,7 +76,9 @@ func footholdAudit(t probe.Target, scopeEv string, groups []string, distro strin
 			Actor:    "the current user",
 			Gains:    "root",
 			Effect:   "run 'sudo -i' now for a root shell with no password; ptrace of same-user shells also exposes any other cached token",
-			Command:  "sudo -i   # token already cached for this session",
+			Command:  "run 'sudo -k' to drop the cached token; set Defaults timestamp_timeout=0",
+			Exploit:  "sudo -i   # token already cached for this session",
+			Confirm:  "sudo -n -v && echo 'token cached'   # succeeds while a sudo credential is cached",
 			Sev:      probe.SevCritical,
 		}
 		return probe.Verdict(t.Report([]probe.Finding{f}))
@@ -87,7 +89,9 @@ func footholdAudit(t probe.Target, scopeEv string, groups []string, distro strin
 			Actor:    "the current user",
 			Gains:    "root",
 			Effect:   "if any of this user's shells holds a live sudo token (they ran sudo within timestamp_timeout), inject into it to run sudo as root without their password",
-			Command:  recipe,
+			Command:  "set Defaults timestamp_timeout=0 and tty_tickets; raise kernel.yama.ptrace_scope",
+			Exploit:  recipe,
+			Confirm:  "id; cat " + ptraceScopeFile + "   # admin group present, and 0 means ptrace of same-user shells is allowed",
 			Sev:      probe.SevHigh,
 		}
 		return probe.Verdict(t.Report([]probe.Finding{f}))
@@ -148,7 +152,9 @@ func rootAudit(t probe.Target, scopeEv, distro string) (bool, string) {
 		Actor:    "sudoers (" + strings.Join(sortedKeys(sudoers), ", ") + ")",
 		Gains:    "root",
 		Effect:   "a co-process run by a sudoer who holds a live sudo token can inject into it (sudo_inject) and run sudo as root without a password",
-		Command:  exploitCommand(distro),
+		Command:  "set kernel.yama.ptrace_scope to 1 or higher (persist via /etc/sysctl.d)",
+		Confirm:  "id; cat " + ptraceScopeFile + "   # 0 allows ptrace of same-user shells; check for a cached token with: sudo -n -v",
+		Exploit:  exploitCommand(distro),
 		Sev:      sev,
 	}
 	return probe.Verdict(t.Report([]probe.Finding{f}))

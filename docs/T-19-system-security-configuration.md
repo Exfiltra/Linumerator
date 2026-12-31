@@ -1,15 +1,14 @@
-# T-21 — System security configuration
+# T-19 — System security configuration
 
 No single ATT&CK technique (host security configuration). Package:
 `checks/pkg/sysconfig` (entry point `sysconfig.Check` -> `scan`).
 
-This check merges three posture surfaces that were previously separate: the former
-T-14 (ASLR), the kernel sysctls of the old T-21, and the MAC and `login.defs` items
-of the old T-22. **T-14 and T-22 are retired; their IDs are not reused.**
+This check covers three posture surfaces: kernel sysctls (including ASLR), Mandatory
+Access Control (SELinux/AppArmor) enforcement, and `login.defs` defaults.
 
 ## What it looks for
 
-T-21 reads `/proc/sys`, `/sys` and `/etc` directly, without running external
+T-19 reads `/proc/sys`, `/sys` and `/etc` directly, without running external
 binaries. Every finding is a host-configuration note (`Actor` and `Gains` empty, so
 no `who:` line) with an explicit severity.
 
@@ -47,15 +46,15 @@ no `who:` line) with an explicit severity.
 | `kernel.randomize_va_space = 1` | Library randomisation is still on; only `0` is reported. |
 | `kernel.kexec_load_disabled`, `kernel.sysrq`, `fs.protected_regular`, `fs.protected_fifos`, `vm.mmap_min_addr`, `kptr_restrict`, `dmesg_restrict`, unprivileged BPF, user namespaces, `perf_event_paranoid` | Need root or a console, only widen kernel attack surface, or are narrow `/tmp` tricks already covered by the symlink/hardlink protections. |
 | Mount options (`/tmp`, `/var/tmp`, `/dev/shm`, `/home`, `/boot`) | `noexec` is trivially bypassed; users cannot create root setuid files or device nodes; `/boot` is root-only. |
-| `/proc` without `hidepid` | The real risk — credentials on other users' process command lines — is reported with evidence by **T-18** (`/proc/<pid>/cmdline`). |
+| `/proc` without `hidepid` | The real risk — credentials on other users' process command lines — is reported with evidence by **T-17** (`/proc/<pid>/cmdline`). |
 | `UMASK 022`, `ENCRYPT_METHOD`, `PASS_MIN_LEN` | The stock default, or decided by PAM on current systems. |
 
 ## Expected output
 
-### Positive (values set temporarily and restored; VM-verified 2026-12-22)
+### Positive
 
 ```
-[+] T-21 - System security configuration (kernel sysctls, ASLR, SELinux/AppArmor, login.defs)
+[+] T-19 - System security configuration (kernel sysctls, ASLR, SELinux/AppArmor, login.defs)
 [!] /proc/sys/fs/protected_symlinks is 0 (expected: 1)
       severity: MEDIUM
 [!] /proc/sys/fs/suid_dumpable is 1 (debug mode; expected: 0 or 2)
@@ -74,7 +73,7 @@ Stock Ubuntu 16.04 (AppArmor enforcing, ASLR 2, link protections on, `UMASK 022`
 CentOS Stream 10 (SELinux enforcing) are clean, as root and as a normal user:
 
 ```
-false  T-21   System security configuration (kernel sysctls, ASLR, SELinux/AppArmor, login.defs)
+false  T-19   System security configuration (kernel sysctls, ASLR, SELinux/AppArmor, login.defs)
 ```
 
 ### Error (`Unavailable`)
@@ -90,6 +89,12 @@ If at least one surface is readable, the check evaluates what it can and returns
 verdict rather than `error`.
 
 ## Confirm by hand
+
+The scanner prints a per-finding `confirm:` line: `cat <path>` for sysctl, SELinux/AppArmor
+status files, and `/etc/login.defs` (reading the setting's value directly rather than
+`namei -l`), or `{ getenforce 2>/dev/null || true; }; { grep -H . /sys/module/apparmor/parameters/enabled 2>/dev/null || echo 'AppArmor not enabled'; }`
+when neither SELinux nor AppArmor is enforcing.
+
 
 ```sh
 sysctl fs.protected_symlinks fs.protected_hardlinks fs.suid_dumpable kernel.randomize_va_space

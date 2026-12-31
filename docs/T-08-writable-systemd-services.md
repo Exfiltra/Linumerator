@@ -96,6 +96,20 @@ scanned instead of the vendor copy) and handles two suffixes:
    new .conf here can set ExecStart= and User=")`. A writable one lets someone add a
    new override even when every existing drop-in is read-only.
 
+7. **Python interpreter library-path hijack** (`pythonExecTarget` →
+   `probe.Target.PythonHijackFindings`, shared with T-07/T-22). When an `Exec*` line
+   runs a Python interpreter on a script — either directly via a `python*` command or
+   via an executable absolute path whose `#!` shebang names CPython (directly or via
+   `env`, read from the first 256 bytes, skipping `scannerRelative` paths) — the
+   interpreter's loadable modules are
+   inspected: a writable stdlib module it loads (the script's top-level `import`s plus
+   the startup set), a writable `.pth` file in a site directory, and a writable
+   `sys.path` directory. The run-as account is the Exec line's `runAs`, so a `User=svc`
+   service escalates to `svc`. **Version-gated** exactly as in T-07: stdlib modules
+   frozen on CPython 3.11+ (`os`, `site`, `codecs`, …) are not reported, because writing
+   their on-disk `.py` is inert (VM-verified on python 3.12); an undetermined
+   interpreter version reports nothing. See `checks/probe/interpimports.go`.
+
 **Writable directories** (`probe.Target.ReplaceableFor`, shared with T-07). A file
 that is not itself writable is still replaceable when someone other than the victim
 can rename it out of its directory and create a new file in its place:
@@ -169,6 +183,7 @@ runs as a dynamic user on systemd >= 232.
 | Scanner-relative targets (`/dev/std*`, `/dev/fd/*`, `/proc/self/*`, `/proc/thread-self/*`) | `scannerRelative` |
 | The loader paths of an ELF with no `DT_NEEDED` while no library is preloaded (`/etc/ld.so.preload`, unit `LD_PRELOAD`); its RUNPATH also while every preload is named by path | `probe.Target.ELFLoaderPathsWithPreload` |
 | An `Exec*` command cleared by a later empty assignment of the same key (`ExecStart=` in a drop-in), applied in unit-then-drop-in order | `execLines` |
+| A stdlib Python module frozen on the host's interpreter version (`os`, `site`, … on CPython 3.11+), or a Python interpreter whose version cannot be determined | `probe.pythonFrozenIn311Plus` + `probe.Target.pythonVersion` (VM-verified on python 3.12) |
 
 ## Expected output
 
@@ -183,7 +198,8 @@ Input — `/etc/systemd/system/srv.service` (`0644 root:root`) containing
       severity: CRITICAL
       effect: is executed by srv.service as root
       who:    any user on the system -> root
-      abuse:  echo 'cp /bin/bash /tmp/rb; chmod +s /tmp/rb' >> /opt/server   # runs as root on restart
+      abuse:  restrict write access: chown root:root /opt/server && chmod go-w /opt/server (or remove it)
+      exploit:  echo 'cp /bin/bash /tmp/rb; chmod +s /tmp/rb' >> /opt/server   # runs as root on restart
 ```
 
 ```text
@@ -194,7 +210,8 @@ true   T-08   Writable systemctl service files
   T-08 /opt/server is writable by any user on the system (0777 root:root) -> is executed by srv.service as root
   T-08 severity: CRITICAL
   T-08 who:     any user on the system -> root
-  T-08 abuse:   echo 'cp /bin/bash /tmp/rb; chmod +s /tmp/rb' >> /opt/server   # runs as root on restart
+  T-08 abuse:   restrict write access: chown root:root /opt/server && chmod go-w /opt/server (or remove it)
+  T-08 exploit:   echo 'cp /bin/bash /tmp/rb; chmod +s /tmp/rb' >> /opt/server   # runs as root on restart
        see docs/T-08-writable-systemd-services.md
 ```
 
@@ -212,7 +229,8 @@ Input — `/etc/systemd/system/w.service` at `0666 root:root`, no `User=`:
       severity: CRITICAL
       effect: its ExecStart runs as root; rewrite it
       who:    any user on the system -> root
-      abuse:  u=/etc/systemd/system/w.service; new=$(sed 's#^ExecStart=.*#ExecStart=/bin/sh -c "cp /bin/bash /tmp/rb;chmod +s /tmp/rb"#' "$u"); printf '%s\n' "$new" > "$u"   # in-place rewrite via redirect (needs file write, not dir write); then on restart: /tmp/rb -p
+      abuse:  restrict write access: chown root:root /etc/systemd/system/w.service && chmod go-w /etc/systemd/system/w.service (or remove it)
+      exploit:  u=/etc/systemd/system/w.service; new=$(sed 's#^ExecStart=.*#ExecStart=/bin/sh -c "cp /bin/bash /tmp/rb;chmod +s /tmp/rb"#' "$u"); printf '%s\n' "$new" > "$u"   # in-place rewrite via redirect (needs file write, not dir write); then on restart: /tmp/rb -p
 ```
 
 ```text
@@ -223,7 +241,8 @@ true   T-08   Writable systemctl service files
   T-08 /etc/systemd/system/w.service is writable by any user on the system (0666 root:root) -> its ExecStart runs as root; rewrite it
   T-08 severity: CRITICAL
   T-08 who:     any user on the system -> root
-  T-08 abuse:   u=/etc/systemd/system/w.service; new=$(sed 's#^ExecStart=.*#ExecStart=/bin/sh -c "cp /bin/bash /tmp/rb;chmod +s /tmp/rb"#' "$u"); printf '%s\n' "$new" > "$u"   # in-place rewrite via redirect (needs file write, not dir write); then on restart: /tmp/rb -p
+  T-08 abuse:   restrict write access: chown root:root /etc/systemd/system/w.service && chmod go-w /etc/systemd/system/w.service (or remove it)
+  T-08 exploit:   u=/etc/systemd/system/w.service; new=$(sed 's#^ExecStart=.*#ExecStart=/bin/sh -c "cp /bin/bash /tmp/rb;chmod +s /tmp/rb"#' "$u"); printf '%s\n' "$new" > "$u"   # in-place rewrite via redirect (needs file write, not dir write); then on restart: /tmp/rb -p
        see docs/T-08-writable-systemd-services.md
 ```
 
@@ -239,7 +258,8 @@ and `/etc/systemd/system/x.service.d/o.conf` at `0666 root:root`. The same appli
       severity: CRITICAL
       effect: is a systemd drop-in for x.service; rewrite its ExecStart= or User=
       who:    any user on the system -> root
-      abuse:  printf '[Service]\nExecStart=\nExecStart=/bin/sh -c "cp /bin/bash /tmp/rb;chmod +s /tmp/rb"\n' >> /etc/systemd/system/x.service.d/o.conf   # drop-in override; runs as the unit's user on restart
+      abuse:  restrict write access: chown root:root /etc/systemd/system/x.service.d/o.conf && chmod go-w /etc/systemd/system/x.service.d/o.conf (or remove it)
+      exploit:  printf '[Service]\nExecStart=\nExecStart=/bin/sh -c "cp /bin/bash /tmp/rb;chmod +s /tmp/rb"\n' >> /etc/systemd/system/x.service.d/o.conf   # drop-in override; runs as the unit's user on restart
 ```
 
 ```text
@@ -258,7 +278,8 @@ assignment wins, so the finding names `bob`:
       severity: HIGH
       effect: is executed by x.service as bob
       who:    any user on the system -> bob
-      abuse:  echo 'cp /bin/bash /tmp/rb; chmod +s /tmp/rb' >> /opt/run.sh   # runs as bob on restart
+      abuse:  restrict write access: chown root:root /opt/run.sh && chmod go-w /opt/run.sh (or remove it)
+      exploit:  echo 'cp /bin/bash /tmp/rb; chmod +s /tmp/rb' >> /opt/run.sh   # runs as bob on restart
 ```
 
 If the drop-in instead contains a bare `User=`, the victim is `root` and the severity
@@ -303,7 +324,8 @@ non-root member:
       severity: CRITICAL
       effect: is a systemd timer activated as root; rewrite its Unit= or OnCalendar to run a unit you control
       who:    members of group ops -> root
-      abuse:  u=/etc/systemd/system/backup.timer; new=$(sed 's#^Unit=.*#Unit=evil.service#' "$u"); printf '%s\n' "$new" > "$u"   # in-place rewrite via redirect (needs file write, not dir write); point the timer at a .service whose ExecStart you can write (see T-08)
+      abuse:  restrict write access: chown root:root /etc/systemd/system/backup.timer && chmod go-w /etc/systemd/system/backup.timer (or remove it)
+      exploit:  u=/etc/systemd/system/backup.timer; new=$(sed 's#^Unit=.*#Unit=evil.service#' "$u"); printf '%s\n' "$new" > "$u"   # in-place rewrite via redirect (needs file write, not dir write); point the timer at a .service whose ExecStart you can write (see T-08)
 ```
 
 ```text
@@ -314,7 +336,8 @@ true   T-08   Writable systemctl service files
   T-08 /etc/systemd/system/backup.timer is writable by members of group ops (0664 root:ops) -> is a systemd timer activated as root; rewrite its Unit= or OnCalendar to run a unit you control
   T-08 severity: CRITICAL
   T-08 who:     members of group ops -> root
-  T-08 abuse:   u=/etc/systemd/system/backup.timer; new=$(sed 's#^Unit=.*#Unit=evil.service#' "$u"); printf '%s\n' "$new" > "$u"   # in-place rewrite via redirect (needs file write, not dir write); point the timer at a .service whose ExecStart you can write (see T-08)
+  T-08 abuse:   restrict write access: chown root:root /etc/systemd/system/backup.timer && chmod go-w /etc/systemd/system/backup.timer (or remove it)
+  T-08 exploit:   u=/etc/systemd/system/backup.timer; new=$(sed 's#^Unit=.*#Unit=evil.service#' "$u"); printf '%s\n' "$new" > "$u"   # in-place rewrite via redirect (needs file write, not dir write); point the timer at a .service whose ExecStart you can write (see T-08)
        see docs/T-08-writable-systemd-services.md
 ```
 
@@ -347,6 +370,11 @@ error  T-08   Writable systemctl service files
 ```
 
 ## Confirm by hand
+
+The scanner prints a per-finding `confirm:` line: `namei -l <path>`, which lists the mode and
+owner of every component on the way to the target — confirming its writability and the
+searchability of each parent directory (reachability) in one command.
+
 
 ```sh
 systemctl cat <unit>                       # unit file plus every drop-in actually used
@@ -471,3 +499,9 @@ service account must not hold a program that runs as root. Prefer vendor units i
 | `TestScannerRelativeTargetsIgnored` | `/dev/fd/3`, `/dev/stdin`, `/proc/self/…` targets → clean |
 | `TestSharedWritablePathKeepsRootVictimAndNamesAllUnits` | one finding, CRITICAL, other units named |
 | `TestSharedRunpathDirNamesBothUnits` | a RUNPATH dir reached from two units names both |
+| `TestServicePythonWritableStdlibModule` | a python `ExecStart` + writable stdlib module → reported |
+| `TestServicePythonUserEscalation` | `User=svc` python service → escalation to `svc` |
+| `TestServicePythonFrozenModuleQuietOn312` | writable frozen `os.py` on python 3.12 → clean |
+| `TestServicePythonDirectShebangPy27` | `ExecStart=/opt/app/job.py` (`#!/usr/bin/python2.7`) → writable `ftplib.py` reported |
+| `TestServicePythonEnvShebangPy3AndFrozenQuiet` | `ExecStart=/opt/app/job.py` (`#!/usr/bin/env python3`) → writable `ftplib.py` reported, frozen `os.py` quiet |
+| `TestServiceNonPythonShebangQuiet` | `ExecStart=/opt/app/run.sh` (`#!/bin/sh`) → no python findings |

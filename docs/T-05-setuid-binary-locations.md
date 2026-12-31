@@ -39,7 +39,7 @@ de-duplicated on path + evidence (`probe.Dedupe`).
   than root can write it (see the writer rules under "Not reported").
 
 The "this directory holds setuid binaries that can be replaced" finding is
-**gone**. A writable system bin directory is T-16's finding. The "swap the
+**gone**. A writable system bin directory is T-15's finding. The "swap the
 binary" idea does not work: a file the attacker drops is owned by the attacker,
 so its setuid bit runs as the attacker.
 
@@ -173,6 +173,11 @@ on a panic: `[error] could not complete: the check panicked: <panic value>`.
 
 ## Confirm by hand
 
+The scanner prints a per-finding `confirm:` line: `namei -l <path>`, which lists the mode and
+owner of every component on the way to the target — confirming its writability and the
+searchability of each parent directory (reachability) in one command.
+
+
 ```sh
 findmnt -T /tmp -o TARGET,OPTIONS; findmnt -T /var/tmp -o TARGET,OPTIONS; findmnt -T /dev/shm -o TARGET,OPTIONS
 find /tmp /var/tmp /dev/shm -maxdepth 3 -type f \( -perm -4000 -o -perm -2000 \) -ls 2>/dev/null
@@ -213,7 +218,7 @@ Longer term:
   `/etc/fstab`.
 - Put binaries with unusual loader paths in a root-only directory, not a shared
   one.
-- A writable system bin directory is reported, and fixed, under T-16.
+- A writable system bin directory is reported, and fixed, under T-15.
 
 ## Known limits
 

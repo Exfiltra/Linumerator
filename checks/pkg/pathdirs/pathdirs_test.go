@@ -84,7 +84,7 @@ func TestFileInsteadOfDirIgnored(t *testing.T) {
 
 // --- PATH values defined in /etc ---
 
-// TestEtcPathSourcesTable covers every PATH source T-16 parses, with the stock
+// TestEtcPathSourcesTable covers every PATH source T-15 parses, with the stock
 // distribution content that must stay clean next to the misconfigurations that
 // must be reported.
 func TestEtcPathSourcesTable(t *testing.T) {
@@ -159,7 +159,7 @@ func TestWritableDirOnEtcPathReported(t *testing.T) {
 }
 
 func TestEtcPathDirAlreadyInSearchPathReportedOnce(t *testing.T) {
-	// /usr/local/bin is in T-16's fixed list; naming it again in /etc/environment
+	// /usr/local/bin is in T-15's fixed list; naming it again in /etc/environment
 	// must not produce a second finding.
 	env := probetest.New(t).
 		Mkdir("/usr/local/bin", 0o777).
